@@ -1,0 +1,11 @@
+import fs from 'node:fs';
+const asar = 'C:/Users/Sjc/AppData/Local/Programs/DeepSeek Harness/resources/app.asar';
+const fd = fs.openSync(asar, 'r');
+const buf = Buffer.alloc(64);
+fs.readSync(fd, buf, 0, 64, 0);
+fs.closeSync(fd);
+const lines = [];
+lines.push('hex: ' + buf.toString('hex').replace(/(.{32})/g, '$1\n'));
+lines.push('u32@0=' + buf.readUInt32LE(0) + ' u32@4=' + buf.readUInt32LE(4) + ' u32@8=' + buf.readUInt32LE(8) + ' u32@12=' + buf.readUInt32LE(12));
+fs.writeFileSync('asar-head.out.txt', lines.join('\n'), 'utf8');
+console.log('ok');

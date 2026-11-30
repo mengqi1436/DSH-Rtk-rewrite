@@ -22,3 +22,15 @@
       name: dsh-pwsh-rtk-rewrite
       config: {}
       disabled: !!js process.platform === 'win32'
+    # Statistics route (host side) feeding the composer-dock readout. A separate
+    # entry because the executor module's default export is a class plugin with
+    # no `apply` to hang a second capability on; this one is `{inject, apply}`
+    # and registers `/rtk-stats/api` on ctx.webServer. Platform-independent.
+    - id: rtk-stats
+      name: dsh-pwsh-rtk-rewrite/lib/stats-plugin.js
+    # ops_bash rewrite bridge (host side): wraps ctx.subprocess.spawn so commands
+    # run through dsh-ops' ops_bash tool (which bypasses ctx.shell entirely) go
+    # through `rtk rewrite` too. Loads after rtk-stats so the fallback accounting
+    # in stats-plugin sees the patch marker.
+    - id: rtk-spawn-rewrite
+      name: dsh-pwsh-rtk-rewrite/lib/spawn-rewrite.js

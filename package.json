@@ -4,10 +4,17 @@
   "description": "DSH shell executor that transparently rewrites commands through `rtk rewrite` before execution on every platform (pwsh on Windows, bash on Linux/macOS; sandbox semantics preserved).",
   "type": "module",
   "exports": {
-    ".": "./index.js"
+    ".": "./index.js",
+    "./client": "./client/client.js",
+    "./lib/stats-plugin.js": "./lib/stats-plugin.js",
+    "./lib/spawn-rewrite.js": "./lib/spawn-rewrite.js",
+    "./lib/spawn-rewrite.js": "./lib/spawn-rewrite.js",
+    "./package.json": "./package.json"
   },
   "files": [
     "index.js",
+    "lib",
+    "client",
     "cordis.patch.yml",
     "README.md",
     "README_zh.md"
@@ -48,6 +55,12 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-locale"
+      ],
+      "platform": "web"
     }
   },
   "devDependencies": {
