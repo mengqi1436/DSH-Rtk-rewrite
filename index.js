@@ -1,7 +1,23 @@
 /**
  * DSH native rtk bridge — a `ctx.shell` provider that transparently rewrites
- * every shell command through `rtk rewrite "<cmd>"` before execution, on
+ * every shell command through `rtk rewrite -- "<cmd>"` before execution, on
  * every platform DSH runs on.
+ *
+ * This module owns the executor only. The savings readout below the composer is
+ * a separate capability in two other entries: `lib/stats-plugin.js` mounts
+ * `/rtk-stats/api` on ctx.webServer (it reads rtk's own history.db), and
+ * `client/client.js` registers the `conversation.composer.dock` seat. Neither
+ * touches this class, so a missing route or seat never affects rewriting.
+ *
+ * Session accounting: execute() also reports every rewrite it performs to
+ * `lib/session-stats.js` (in-memory, per session, no disk). rtk's own history.db
+ * has no session column, so "how many commands were rewritten in this
+ * conversation" can only be answered from inside the rewrite itself. The record
+ * is taken inside its own try/catch and never feeds back into the execution path:
+ * a failure there loses one accounting entry and nothing else. `lib/stats-plugin.js`
+ * records the complementary half — shell commands that bypass ctx.shell
+ * (`ops_bash`) and are therefore never rewritten — as a separate count, so the
+ * two numbers are never mixed.
  *
  * Platform mapping (mirrors the kernel's own shell selection,
  * dsh-settings/lib/index.js: `shell: process.platform === "win32" ?
@@ -43,6 +59,7 @@ import { execFile } from 'node:child_process';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { existsSync } from 'node:fs';
+import { recordRewrite } from './lib/session-stats.js';
 
 /**
  * Per-platform base executor, mirroring the kernel's own shell selection.
@@ -140,6 +157,13 @@ if (typeof ExecutorBase !== 'function') {
 }
 
 const REWRITE_TIMEOUT_MS = 5000;
+/**
+ * Session key carried on the spec by dsh-shell-env
+ * (`dsh-shell-env/src/index.ts`: `values[DSH_SESSION_ID_KEY] = execution.agent.session.header.id`).
+ * Subagents get their own (child) session id here; the read side walks
+ * `parentSession` back to the root conversation.
+ */
+const SESSION_ID_KEY = 'DSH_SESSION_ID';
 const RTK_BIN = process.env.RTK_BIN || 'rtk';
 const log = (...parts) => console.log('[rtk-rewrite]', ...parts);
 const warn = (...parts) => console.warn('[rtk-rewrite]', ...parts);
@@ -205,12 +229,13 @@ function isRtkSegment(segment) {
  * True when every segment of `command` already invokes rtk, so rewriting it
  * would only ask rtk to echo the line back.
  *
- * Upstream guard this parallels (`registry.rs`; the line numbers below are the
- * `origin/develop` snapshot `24ff2267`, which is what rtk 1.2.1 ships — on the older
- * checkout `bd7f87e` the same two sites sit at `:836` / `:2008`):
- *   - single-command entry `:832` — `!has_compound && (trimmed.starts_with("rtk ")
+ * Upstream guard this parallels (`src/discover/registry.rs`; the line numbers below
+ * are rtk 1.3.0 — in the `24ff2267` snapshot that shipped 1.2.1 the same two sites
+ * sat at `:832` / `:2004`, and on the older `bd7f87e` checkout at `:836` / `:2008`;
+ * the guard text is byte-identical in all three, so the widening below still holds):
+ *   - single-command entry `:1050` — `!has_compound && (trimmed.starts_with("rtk ")
  *     || trimmed == "rtk")` returns `trimmed` unchanged;
- *   - compound-segment entry `:2004` — the same `starts_with("rtk ") || == "rtk"`
+ *   - compound-segment entry `:2224` — the same `starts_with("rtk ") || == "rtk"`
  *     test, applied per segment.
  * So upstream is case-sensitive, literal-only, does not reduce a path to its
  * basename, and never short-circuits a compound line as a whole.
@@ -285,8 +310,9 @@ export function isRtkInvocation(command) {
  * Resolves the rewritten command string, or null when the command must run
  * unrewritten (no equivalent / rtk unavailable / timeout / any failure).
  *
- * Exit-code contract (`src/hooks/rewrite_cmd.rs:110-125` in rtk 1.2.1,
- * unchanged since 0.50.0; mirrored in `rtk rewrite --help`):
+ * Exit-code contract (`src/hooks/rewrite_cmd.rs` in rtk 1.3.0: `run()` starts at
+ * `:91` and the exit branches sit at `:111-124`; 1.2.1 carried the same text at
+ * `:110-125`, unchanged since 0.50.0 — mirrored in `rtk rewrite --help`):
  * 0 = rewritten, allow rules cover every command; it is also what an
  * `RTK_REWRITE_HOST=openclaw` host reports where the default is 3 (`claude`,
  * `codex`, `pi`, `hermes`, `omp`, `opencode` and unset all stay 3), so both codes
@@ -310,10 +336,20 @@ function rtkRewrite(command) {
   return new Promise((resolve) => {
     execFile(
       RTK_BIN,
-      // `--` keeps clap from eating a leading-dash command as its own flag:
+      // `--` unconditionally: that is the upstream delegate contract, not just a
+      // leading-dash fix. All six official delegates pass it on every call
+      // (`hooks/claude/rtk-rewrite.sh:59`, `.claude/hooks/rtk-rewrite.sh`,
+      // `hooks/cursor/rtk-rewrite.sh`, `hooks/hermes/rtk-rewrite/__init__.py`,
+      // `hooks/pi/rtk.ts`, `openclaw/index.ts`; asserted in
+      // `tests/rewrite_delegates_test.rs`), and rtk's own help example reads
+      // `rtk rewrite -- "$CMD"` (`src/lib.rs:1102` in rtk 1.3.0). Measured on
+      // 1.3.0: for non-dash commands the `--` is inert (`git status` -> exit 3 +
+      // `rtk git status` with or without it), so this only removes a branch.
+      //
+      // It also keeps clap from eating a leading-dash command as its own flag:
       // `rtk rewrite -h` would print help on stdout and exit 0, and that text
       // would then be handed to the shell as if it were a rewritten command.
-      command.startsWith('-') ? ['rewrite', '--', command] : ['rewrite', command],
+      ['rewrite', '--', command],
       { timeout: REWRITE_TIMEOUT_MS, windowsHide: true },
       (err, stdout) => {
         const out = String(stdout || '').trim();
@@ -352,6 +388,26 @@ function rtkRewrite(command) {
  * byte-identical for both — the rewrite is pure text handling, and both base
  * classes consume the same spec shape ({...spec, command}).
  */
+/**
+ * Report one rewrite to the in-memory session ledger.
+ *
+ * Swallows everything: `spec.dshEnv` is a frozen object supplied by the caller and
+ * the ledger is plain JS, but accounting must never be able to fail a command. The
+ * outer try/catch is redundant on purpose — recordRewrite() already guards itself.
+ */
+function recordSessionRewrite(spec, rewritten) {
+  try {
+    const sessionId = spec.dshEnv?.[SESSION_ID_KEY];
+    recordRewrite(typeof sessionId === 'string' ? sessionId : '', {
+      from: spec.command,
+      to: rewritten,
+      workdir: spec.workdir,
+    });
+  } catch (err) {
+    warn(`session stats skipped (${err?.message ?? err})`);
+  }
+}
+
 export default class RtkShellExecutor extends ExecutorBase {
   async execute(spec) {
     // This plugin's own global kill switch (rtk itself has no equivalent
@@ -375,6 +431,8 @@ export default class RtkShellExecutor extends ExecutorBase {
     // thing standing between us and re-running the same command text.
     if (rewritten && rewritten !== spec.command) {
       log(JSON.stringify(spec.command), '->', JSON.stringify(rewritten));
+      // Accounting only. Never awaited, never throws, never changes what runs.
+      recordSessionRewrite(spec, rewritten);
       // Spread keeps workdir/timeoutMs/signal/stdin/env and the sandbox
       // policy fields resolve() stamped; only the command text changes.
       return super.execute({ ...spec, command: rewritten });

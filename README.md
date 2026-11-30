@@ -61,7 +61,7 @@ rewrite.
 | **ruby** | `bundle install/update`, `rake test`, `rails test`, `rspec`, `rubocop` |
 | **rust** | `cargo build/test/clippy/check/fmt/install` |
 | **scala** | `sbt test/testOnly/testQuick/compile/run/clean/assembly/package` |
-| **system** | `cat`/`head`/`tail` (→ `rtk read`), `grep`, `rg`, `ast-grep`, `ls`, `find`, `tree`, `wc`, `diff`, `ctest`, `du`, `df`, `ps`, `stat`, `jq`, `just`, `make`, `mix`, `pio run`, `quarto render`, `task`, `turbo`, `trunk build`, `nx`, `yamllint`, `shellcheck`, `markdownlint`, `hadolint`, `gcc`, `ty` |
+| **system** | `cat`/`head`/`tail` (→ `rtk read`), `grep`, `rg`, `ast-grep`, `ls`, `find`, `tree`, `wc`, `diff`, `ctest`, `du`, `df`, `ps`, `stat`, `jq`, `just`, `make`, `mix`, `pio run`, `quarto render`, `task`, `turbo`, `trunk build`, `nx`, `yamllint`, `shellcheck`, `markdownlint`, `hadolint`, `gcc`, `ty`, `nix search` (only `nix [flags] search`; `nix build`/`nix eval`/`nix shell` stay exit 1 — added in rtk 1.3.0) |
 
 Beyond the 12 source families, rtk also ships TOML-defined filters
 (`src/filters/*.toml`, 62 of them upstream). They go through the same
@@ -79,7 +79,8 @@ rtk **strips a wrapper prefix, rewrites the inner command, and puts the prefix b
 That is rtk-side behaviour (upstream constants `ROUTABLE_WRAPPER_PREFIXES`,
 `SHELL_KEYWORD_PREFIXES`, `PROCESS_WRAPPERS`; the peel depth cap is
 `MAX_PREFIX_DEPTH = 10`); the plugin hands rtk the whole command and does no prefix
-handling of its own. Measured on rtk 1.2.1:
+handling of its own. Measured on rtk 1.2.1, re-measured row by row on rtk 1.3.0
+(2026-11-30) — every row below reproduces identically:
 
 | Input | Measured output |
 |-------|-----------------|
@@ -219,8 +220,9 @@ in group H). After installing v1.1.3,
 - **rtk with the `rtk rewrite` subcommand** on PATH (upstream reference hook states
   `Requires: rtk >= 0.23.0`; use the `RTK_BIN` environment variable to point at an
   alias or a non-PATH install). Contract verified against rtk 0.50.0, re-verified
-  against 0.51.0 on 2026-10-03, re-verified against 1.1.0 on 2026-11-08, and
-  re-verified against 1.2.1 on 2026-11-20: exit-code semantics unchanged throughout.
+  against 0.51.0 on 2026-10-03, re-verified against 1.1.0 on 2026-11-08,
+  re-verified against 1.2.1 on 2026-11-20, and re-verified against 1.3.0 on
+  2026-11-30: exit-code semantics unchanged throughout.
 - Windows + PowerShell **or** Linux/macOS + bash: on win32 the plugin replaces the
   pwsh executor (`SandboxPwshExecutor`); on linux/darwin it replaces the bash
   executor (`SandboxBashExecutor`) — the same two base-bundle lines the kernel
@@ -237,15 +239,16 @@ internals. That contract has been stable across every version probed:
 | 0.50.0 | 2026-09-25 | exit 3 + stdout for a supported command, exit 1 + no output otherwise |
 | 0.51.0 | 2026-10-03 | unchanged |
 | 1.1.0 (this machine) | 2026-11-08 | unchanged; also the version the full command-family table above was measured on |
-| 1.2.1 (this machine, current) | 2026-11-20 | unchanged; exit 3/1 semantics, identity pass-through, compound/pipeline rewriting and the `RTK_DISABLED=` prefix all reproduce. The v1.2.0→v1.2.1 changes are confined to cargo prefix routing, the proxy and hook integrity — the `rewrite` contract is untouched |
+| 1.2.1 (this machine, then) | 2026-11-20 | unchanged; exit 3/1 semantics, identity pass-through, compound/pipeline rewriting and the `RTK_DISABLED=` prefix all reproduce. The v1.2.0→v1.2.1 changes are confined to cargo prefix routing, the proxy and hook integrity — the `rewrite` contract is untouched |
+| 1.3.0 (this machine, current) | 2026-11-30 | unchanged. All four exit-code values keep their meaning (Allow 0 / Deny 2 / Ask 3 / Default 3 / Defer 1); the recursion guard text is byte-identical to 1.2.1 at `src/discover/registry.rs:1050` and `:2224`; `rtk gain -f json` still carries the same 8-field `summary` block. The one new route is `rtk nix` (matches `nix [flags] search` only). Every row of the prefix and identity-guard tables above re-measured identically |
 
 **The identity guard is a literal, case-sensitive match — a hard ceiling on the rtk side.**
 rtk only treats a command as "already an rtk invocation" when the first word is literally
 `rtk ` (case-sensitive, no path form, no `.exe` form). So all of the following are taken
 as **ordinary commands** and measure **exit 1** (no rewrite):
 
-| Input | Measured on rtk 1.2.1 |
-|-------|-----------------------|
+| Input | Measured on rtk 1.2.1, identical on 1.3.0 |
+|-------|------------------------------------------|
 | `RTK git status` | exit 1 |
 | `./rtk git status` | exit 1 |
 | `rtk.exe git status` | exit 1 |
@@ -486,6 +489,45 @@ for rtk's compact format in the tool output.
 **Effective**: the desktop app is the same Windows + pwsh environment, so the plugin
 works as usual; **restart the desktop app** after installation.
 
+## Stats readout (below the composer)
+
+The plugin renders one line of rtk savings directly below the composer card, e.g.:
+
+```
+rtk  18 cmds · saved 2.1K tokens (23.8%)
+```
+
+**It does not parse `rtk gain` output.** It reads rtk's own history database at
+`<rtk data dir>/history.db` (Windows `%LOCALAPPDATA%\rtk\history.db`; elsewhere
+`$XDG_DATA_HOME/rtk/history.db` or `~/.local/share/rtk/history.db`). `rtk gain` is only
+a read-only projection of that table: it reports one aggregate, does not split by
+project, and a plain `-f json` carries a single `summary` block (8 fields, unchanged in
+rtk 1.3.0; `-f json --history` additionally emits `output_accounting`, `commands[]` and
+`recall_events[]`, each capped at 100 rows — the plugin deliberately reads the table
+instead, so no cap applies to it). The table itself carries
+`project_path` and per-row `saved_tokens`, so "how much did this project save, over how
+many commands" is one SQL query.
+
+- **What the numbers mean**: `saved` is rtk's recorded saving; the percentage is over
+  "what would have entered the context" = actual output + saved. The project scope is
+  shown when it has rows, otherwise the global scope is.
+- **Where it goes**: the official `conversation.composer.dock` seat
+  (`@deepseek-ai/dsh-client-ui-conversation` declares it `kind: 'list'`,
+  `scope: 'session'` in `slots.ts`; `InputBar.tsx` renders it in the very slot where the
+  host draws its own context-occupancy meter). `order: 5` places it after the host's own
+  stats (`order: 0`).
+- **Data path**: the same-origin route `/rtk-stats/api/summary?sessionId=…`, reading
+  `history.db` over a read-only connection, and it must pass the host's
+  `ctx.connection.requestRejection(req)` first — since 0.2.0-rc.1 plugin prefix routes
+  are not authenticated by the host, so skipping the fence leaves a bare route.
+- **Every failure is soft**: missing database, missing `node:sqlite` (Node < 22.5), a
+  host without the seat, a route that never mounted — the readout simply does not
+  render, and command rewriting/execution is untouched.
+- **When it stays hidden**: with no rows for either scope the whole line is omitted, so
+  an empty row never pushes the host's own session stats down.
+- **Turning it off**: override the `rtk-stats` line in the profile patch with
+  `disabled: true`; rewriting is unaffected.
+
 ## Disabling
 
 - **Single command**: environment variable `RTK_DISABLED=1` — this is the plugin's own
@@ -510,7 +552,7 @@ correctness — the original command always runs when there is no equivalent:
 - **No rewrite of commands with a file redirect** (`git status > out.txt`) or a
   command substitution (`echo $(git status)`); rtk refuses constructs it cannot attest.
 - **Some sub-invocations are narrower than the tool's own surface.** Examples measured
-  on rtk 1.2.1 (identical to 1.1.0): `npm test` and `pnpm test` are not rewritten (the rules cover
+  on rtk 1.2.1 (identical to 1.1.0, and still identical on 1.3.0): `npm test` and `pnpm test` are not rewritten (the rules cover
   `npm run/exec/x` and `pnpm run/exec/i/install/list/ls/outdated`, not the bare `test`
   script alias); `dotnet build` is rewritten but `dotnet test` is not; `vitest run`
   comes back as `rtk vitest` (the `run` word is absorbed by rtk). All of these are rtk
@@ -519,7 +561,7 @@ correctness — the original command always runs when there is no equivalent:
   comes back unchanged under exit 0/3; suppression is the caller's job, which is why
   the plugin compares the result against the input.
 - **Pipelines, groups and flags are taken exactly as rtk takes them.** Measured one by
-  one on rtk 1.2.1: `ls | wc -l` and `git log | wc -l` both **exit 1** (upstream
+  one on rtk 1.2.1 and re-run on 1.3.0 with identical results: `ls | wc -l` and `git log | wc -l` both **exit 1** (upstream
   `hooks/README.md` lists `wc` as pipeline-safe, which the measurement does not bear
   out); `git status |& git log` **exit 1** (`|&` unsupported); `{ git status; }` and
   `( git status )` **exit 1** (groups are not rewritten); `cat -v f.txt` **exit 1**
@@ -531,7 +573,7 @@ correctness — the original command always runs when there is no equivalent:
 ## Verification
 
 ```powershell
-node test.js               # zero-dependency suite, 14 groups (check count grows as
+node test.js               # zero-dependency suite, 16 groups (check count grows as
                            # coverage is added; printed in the final tally line)
                            #   A  rewrite exit-code contract (injected fake rtk,
                            #      including exit 2 with a message)
@@ -543,7 +585,8 @@ node test.js               # zero-dependency suite, 14 groups (check count grows
                            #   D  failure safety
                            #   D2 failure safety, supplementary
                            #   E0 export surface and module boundary
-                           #   E1a isRtkInvocation unit checks
+                           #   E1a leading-dash commands (fake rtk, plus the
+                           #      every-call-carries-`--` guard)
                            #   E1b leading-dash commands (real rtk)
                            #   E  isRtkInvocation unit checks, supplementary set
                            #   F  compound commands & pipelines (real rtk)
@@ -551,6 +594,8 @@ node test.js               # zero-dependency suite, 14 groups (check count grows
                            #   H  module contract (exports, package.json, patch file)
                            #   I  multi-platform bash executor (linux/darwin branches
                            #      via RTK_TEST_PLATFORM, real module-loading path)
+                           #   J  stats module (history.db read, route contract, package.json/patch)
+                           #   K  client readout module (composer dock seat registration, soft failure)
 ```
 
 The suite injects a **fake rtk** through `RTK_BIN` — a small `rewrite` script whose exit
@@ -597,7 +642,8 @@ checked case by case by a reproducible probe script.
 **Three evidence channels** (rtk compiles its whole rule table into the binary, with no
 resource section and no config file to edit, so all three are needed for cross-checking):
 
-1. **Static PE inspection** (REA): target `rtk.exe`, rtk 1.2.1, PE32+ amd64,
+1. **Static PE inspection** (REA): target `rtk.exe`, rtk 1.2.1 (this channel was **not**
+   re-run against the 1.3.0 binary — the digests below are the 1.2.1 artifact), PE32+ amd64,
    `sha256=54a980783fc18816b51f2100d714fbe1c7ce1c3f9d88d65f38dd17ac849a0c25`,
    18,560,000 bytes; no delay-imports and no PE resource directory
    (`directories: []`, `resources: []`) — rules, filters and permission rules are all
@@ -631,7 +677,8 @@ defined as "the plugin skips (no spawn) but rtk would actually rewrite". The rev
 "plugin does not skip but rtk rewrites nothing" — costs one extra spawn and is harmless,
 so it is not counted.
 
-**Current measured output** (rtk 1.2.1, this machine, after the v1.1.14 fix):
+**Current measured output** (re-run on rtk 1.3.0, this machine, 2026-11-30; first measured
+on 1.2.1 after the v1.1.14 fix — the numbers are unchanged):
 
 ```
 总用例: 47 | 分歧(漏改写): 0
@@ -654,16 +701,22 @@ splitting, handing the whitespace form to rtk to normalise.
 
 A wider `lead-verify.mjs` sweep (113 cases: compound/pipeline/background/multi-line, all
 four whitespace classes, the 8 rtk spellings, 9 transparent prefixes, 20 refused constructs)
-reports **0** invariant violations as well, with 43 harmless extra spawns.
+reports **0** invariant violations as well, with 41 harmless extra spawns.
 
 ## File Layout
 
 ```
 ├── index.js          # RtkShellExecutor, platform-mapped
 │                     # (isRtkInvocation + rtkRewrite + execute; win32 → pwsh base, else bash base)
-├── cordis.patch.yml  # bundle patch: disable pwsh/bash-sandbox + insert rtk-pwsh-shell / rtk-bash-shell
-├── package.json      # dsh.bundle.patch points at the patch file; no runtime dependencies
-├── test.js           # zero-dependency verification suite (14 groups)
+├── lib/
+│   ├── stats.js      # reads rtk history.db (node:sqlite, read-only, fail-open)
+│   ├── http.js       # /rtk-stats/api route handler (passes the host connection fence)
+│   └── stats-plugin.js # cordis plugin exposing the stats route ({inject, apply})
+├── client/
+│   └── client.js     # readout below the composer (__ModuleLoader__ single-file module)
+├── cordis.patch.yml  # bundle patch: disable pwsh/bash-sandbox + insert rtk-pwsh-shell / rtk-bash-shell / rtk-stats
+├── package.json      # dsh.bundle.patch + dsh.client; no runtime dependencies
+├── test.js           # zero-dependency verification suite (16 groups)
 ├── README.md         # English (this file)
 └── README_zh.md      # 中文
 ```

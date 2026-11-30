@@ -69,8 +69,12 @@ function setupSandbox() {
   // 假 rtk：node 把 execFile 的第一项（`rewrite`）当脚本路径，因此执行时
   //   process.argv = [node, <.../rewrite>, ...真正传给 rtk 的参数]
   // scriptArgs = process.argv.slice(2) 即「rtk 收到的参数」，不含子命令名：
-  //   plugin 传 ['rewrite', cmd]        → scriptArgs = [cmd]
-  //   plugin 传 ['rewrite', '--', cmd]  → scriptArgs = ['--', cmd]（P1-1 的修法）
+  //   plugin 传 ['rewrite', cmd]        → scriptArgs = [cmd]          （v1.3.0 前的条件式形态）
+  //   plugin 传 ['rewrite', '--', cmd]  → scriptArgs = ['--', cmd]     （P1-1 的修法，现为唯一形态）
+  // 插件现已**恒传** `--`（对齐上游 delegate 契约，见 index.js 的 argv 构造处），所以
+  // 「未隔离」分支不再是被测代码会走到的路径 —— 它只作防回归取证保留：万一将来有人把
+  // argv 改回「只在命令以 - 开头时才加 --」，假 rtk 立刻复现 clap 把 -h 当自己的 flag
+  // → HELP 文本到 stdout + exit 0 的 P1-1 原貌，E1a 的守护断言随即变红。
   // 假 rtk 复刻真 rtk 的 clap 语义：未隔离且命令以 "-" 开头 → HELP 文本到 stdout + exit 0。
   // 这样即使 CI runner 上没有 rtk，也能在 P1-1 的正反两面锁住回归。
   //
@@ -758,7 +762,8 @@ async function main() {
       const quoted = 'git log --format="%h %s"';
       eq(G_D, '含双引号的命令 → 原样交回', await executedCommand(executor, { command: quoted }, 'exit1'), quoted);
 
-      // RTK_DISABLED=1：这是**插件自加**的开关（index.js:138），
+      // RTK_DISABLED=1：这是**插件自加**的开关（index.js:377，`process.env.RTK_DISABLED === '1'` 早退；
+      // 曾写 index.js:138，T3 改动后行号漂移到 377），
       // 不是 rtk 的开关 —— 实测 `RTK_DISABLED=1 rtk rewrite 'git status'` 照改 exit 3。
       // 所以断言只能是「插件层跳过 rewrite 调用」，不能断言「rtk 不生效」。
       process.env.RTK_DISABLED = '1';
@@ -913,14 +918,21 @@ async function main() {
           `实际 argv: ${JSON.stringify(calls[0]?.argv)}`);
       }
 
-      // 3) 反向守护：正常命令不得被加 `--`（否则 rtk 会把 -- 当命令的一部分）
+      // 3) 正向守护：正常命令也必须带 `--`（上游 delegate 契约，v1.3.0 起恒传）
+      //    本机 rtk 1.3.0 实测：非 dash 命令加不加 -- 的 exit code 与 stdout 逐字节相同，
+      //    所以无条件隔离零副作用；而 dash 命令不加 -- 就会走上面那条 help 泄漏路径。
+      //
+      //    `seenCalls` 累积本组全部调用：每条用例前后都有 resetRtkCalls()，日志会被清空，
+      //    所以末尾的全量守护必须读累积数组而不是 rtkCalls()（否则只剩最后一条，守护名不副实）。
+      const seenCalls = [];
       for (const cmd of ['git status --short', 'ls -la', 'git status && git diff', 'git log --oneline -5', 'cargo test --all']) {
         resetRtkCalls();
         const executed = await executedCommand(executor, { command: cmd });
         eq(G_E1, `正常命令「${cmd}」→ 被正常改写`, executed, `rtk ${cmd}`);
         const calls = rtkCalls();
-        check(G_E1, `正常命令「${cmd}」→ 未被加 -- 隔离符`,
-          calls.length === 1 && calls[0].isolated === false,
+        seenCalls.push(...calls);
+        check(G_E1, `正常命令「${cmd}」→ 也带 -- 隔离符（上游 delegate 契约）`,
+          calls.length === 1 && calls[0].isolated === true,
           `实际 argv: ${JSON.stringify(calls[0]?.argv)}`);
       }
 
@@ -928,8 +940,17 @@ async function main() {
       resetRtkCalls();
       const padded = '  -h';
       const executedPadded = await executedCommand(executor, { command: padded });
+      seenCalls.push(...rtkCalls());
       check(G_E1, '前置空白的「  -h」→ 不得执行 help 文本',
         !/^Usage:/m.test(executedPadded), `实际执行: ${JSON.stringify(String(executedPadded).slice(0, 80))}`);
+
+      // 5) 全量守护：本组所有用例跑完后，累积到的**每一条**调用都必须带 -- 隔离符。
+      //    比逐条断言更严 —— 任何未来回退到「条件传 --」的改动，只要漏掉一条命令就变红，
+      //    不必依赖某个具体用例恰好踩到 dash 形态。必须放在本组末尾（所有调用之后），
+      //    且必须读 seenCalls（rtkCalls() 已被各用例的 reset 清空）。
+      check(G_E1, `全量守护：本组累积 ${seenCalls.length} 次 rtk 调用无一例外都带 -- 隔离符`,
+        seenCalls.length > 1 && seenCalls.every((c) => c.isolated === true),
+        `未隔离的调用: ${JSON.stringify(seenCalls.filter((c) => c.isolated !== true).map((c) => c.argv))}`);
     }
 
     // E1b：真 rtk 分支（FAST 或无 rtk 时跳过）
@@ -1358,6 +1379,832 @@ async function main() {
           process.platform === 'win32' ? 'SandboxPwshExecutor' : 'SandboxBashExecutor');
         eq(G_I, '默认平台改写链路 → 正常',
           await executedCommand(win.executor, { command: 'git status' }), 'rtk git status');
+      }
+
+      // ─────────── J. 统计模块（rtk history.db 读取 + 路由契约） ───────────
+      // 不依赖真 rtk：用临时 sqlite 库造数据。node:sqlite 自 Node 22.5 起内置，
+      // 更早的 runner 上「读不到」本身就是契约的一部分（fail-open 返回 ok:false），
+      // 所以两种环境都断言。BS 用来构造 Windows 路径，避免源码里堆反斜杠转义。
+      const G_J = 'J. 统计模块';
+      {
+        const BS = String.fromCharCode(92);
+        const LONG_PATH = BS + BS + '?' + BS + 'D:' + BS + 'Code' + BS + 'DSH-Rtk-rewrite';
+        const OTHER_PATH = BS + BS + '?' + BS + 'D:' + BS + 'Code' + BS + 'other';
+        const stats = await import(pathToFileURL(path.join(ROOT, 'lib', 'stats.js')).href);
+
+        check(G_J, 'normalizeProjectPath 已导出', typeof stats.normalizeProjectPath === 'function');
+        eq(G_J, '空串归一化仍为空', stats.normalizeProjectPath(''), '');
+        eq(G_J, 'Windows 长路径前缀被剥离并转小写',
+          stats.normalizeProjectPath(LONG_PATH), 'd:/code/dsh-rtk-rewrite');
+        eq(G_J, '反斜杠与尾部分隔符归一',
+          stats.normalizeProjectPath('D:' + BS + 'Code' + BS + 'X' + BS), 'd:/code/x');
+        eq(G_J, '已归一化的输入保持不变',
+          stats.normalizeProjectPath('d:/code/x'), 'd:/code/x');
+        eq(G_J, '长路径与普通路径归一后相等（本项目两种写法都能命中）',
+          stats.normalizeProjectPath(LONG_PATH), stats.normalizeProjectPath('D:/Code/DSH-Rtk-rewrite'));
+
+        const sqlite = await import('node:sqlite').catch(() => null);
+        if (sqlite === null) {
+          // Node < 22.5：没有 node:sqlite，读统计必须优雅降级而不是抛。
+          const degraded = await stats.readRtkStats({ db: path.join(TMP, 'absent.db') });
+          eq(G_J, 'node:sqlite 缺失时 readRtkStats fail-open', degraded.ok, false);
+          check(G_J, 'node:sqlite 缺失时带 error 文案',
+            typeof degraded.error === 'string' && degraded.error.length > 0, JSON.stringify(degraded));
+        } else {
+          const dbPath = path.join(TMP, 'history.db');
+          rmSync(dbPath, { force: true });
+          const db = new sqlite.DatabaseSync(dbPath);
+          db.exec('CREATE TABLE commands (id INTEGER PRIMARY KEY, timestamp TEXT NOT NULL, '
+            + 'original_cmd TEXT NOT NULL, rtk_cmd TEXT NOT NULL, input_tokens INTEGER NOT NULL, '
+            + 'output_tokens INTEGER NOT NULL, saved_tokens INTEGER NOT NULL, savings_pct REAL NOT NULL, '
+            + 'exec_time_ms INTEGER DEFAULT 0, project_path TEXT DEFAULT \'\')');
+          const ins = db.prepare('INSERT INTO commands (timestamp, original_cmd, rtk_cmd, '
+            + 'input_tokens, output_tokens, saved_tokens, savings_pct, project_path) VALUES (?,?,?,?,?,?,?,?)');
+          ins.run('2026-11-30T01:00:00Z', 'a', 'rtk a', 100, 50, 50, 50, LONG_PATH);
+          ins.run('2026-11-30T02:00:00Z', 'b', 'rtk b', 200, 150, 50, 25, OTHER_PATH);
+          ins.run('2026-11-30T03:00:00Z', 'c', 'rtk c', 10, 10, 0, 0, LONG_PATH);
+          db.close();
+
+          const all = await stats.readRtkStats({ db: dbPath });
+          eq(G_J, '全局汇总 ok', all.ok, true);
+          eq(G_J, '全局命令数', all.total.commands, 3);
+          eq(G_J, '全局节省 token', all.total.saved, 100);
+          eq(G_J, '全局 pct = saved / (output + saved)', all.total.pct, 32.3);
+          eq(G_J, '未给 cwd 时 project 为 null', all.project, null);
+
+          const proj = await stats.readRtkStats({ db: dbPath, cwd: 'D:/Code/DSH-Rtk-rewrite' });
+          eq(G_J, '本项目命令数（长路径与普通路径都命中）', proj.project.commands, 2);
+          // 本项目两条记录：saved 50 + 0 = 50；output 50 + 10 = 60；
+          // 分母是「原本会进上下文的量」= output + saved = 110 → 45.5%。
+          eq(G_J, '本项目节省 token', proj.project.saved, 50);
+          eq(G_J, '本项目 pct = saved / (output + saved)', proj.project.pct, 45.5);
+          eq(G_J, '本项目 lastAt 取最新一条', proj.project.lastAt, '2026-11-30T03:00:00Z');
+
+          const none = await stats.readRtkStats({ db: dbPath, cwd: 'D:/Code/none' });
+          eq(G_J, '无记录的项目命令数为 0', none.project.commands, 0);
+          eq(G_J, '无记录的项目 pct 为 0（不除零）', none.project.pct, 0);
+          eq(G_J, '库不存在时 fail-open', (await stats.readRtkStats({ db: path.join(TMP, 'absent.db') })).ok, false);
+        }
+
+        // 路由契约：方法、端点、连接栅栏各自的行为。
+        const http = await import(pathToFileURL(path.join(ROOT, 'lib', 'http.js')).href);
+        check(G_J, 'handleStatsRequest 已导出', typeof http.handleStatsRequest === 'function');
+        const callRoute = async (req, ctx) => {
+          const out = { statusCode: 0, headers: {}, body: '' };
+          const res = {
+            get statusCode() { return out.statusCode; },
+            set statusCode(v) { out.statusCode = v; },
+            setHeader(k, v) { out.headers[k.toLowerCase()] = v; },
+            end(b) { out.body = b === undefined ? '' : String(b); },
+            get headersSent() { return out.body !== ''; },
+          };
+          await http.handleStatsRequest(req, res, ctx);
+          let parsed = null;
+          try { parsed = JSON.parse(out.body); } catch { parsed = null; }
+          return { status: out.statusCode, body: parsed, headers: out.headers };
+        };
+        const noServices = { get: () => undefined };
+
+        const health = await callRoute({ method: 'GET', url: '/rtk-stats/api/health', headers: {} }, noServices);
+        eq(G_J, 'health 返回 200', health.status, 200);
+        eq(G_J, 'health 返回 ok', health.body.ok, true);
+        eq(G_J, '响应带 no-store', health.headers['cache-control'], 'no-store');
+
+        const bogus = await callRoute({ method: 'GET', url: '/rtk-stats/api/bogus', headers: {} }, noServices);
+        eq(G_J, '未知端点返回 404', bogus.status, 404);
+
+        const post = await callRoute({ method: 'POST', url: '/rtk-stats/api/summary', headers: {} }, noServices);
+        eq(G_J, '非 GET 返回 405', post.status, 405);
+        eq(G_J, '405 带 Allow 头', post.headers.allow, 'GET, HEAD');
+
+        const guarded = { get: (name) => name === 'connection' ? { requestRejection: () => 401 } : undefined };
+        const denied = await callRoute({ method: 'GET', url: '/rtk-stats/api/summary', headers: {} }, guarded);
+        eq(G_J, '连接栅栏 401 原样透出', denied.status, 401);
+        eq(G_J, '401 返回 UNAUTHORIZED 码', denied.body.code, 'UNAUTHORIZED');
+
+        const forbidden = { get: (name) => name === 'connection' ? { requestRejection: () => 403 } : undefined };
+        const denied403 = await callRoute({ method: 'GET', url: '/rtk-stats/api/summary', headers: {} }, forbidden);
+        eq(G_J, '连接栅栏 403 原样透出', denied403.status, 403);
+        eq(G_J, '403 返回 FORBIDDEN 码', denied403.body.code, 'FORBIDDEN');
+
+        // 会话 header.cwd 是项目权威：sessions 给得出就用它，给不出才退回 query。
+        const withSession = {
+          get: (name) => name === 'sessions'
+            ? { get: (id) => id === 'sess-1' ? { header: { cwd: 'D:/Code/DSH-Rtk-rewrite' } } : undefined }
+            : undefined,
+        };
+        const noDb = await callRoute(
+          { method: 'GET', url: '/rtk-stats/api/summary?sessionId=sess-1&cwd=D:/Code/wrong', headers: {} },
+          withSession,
+        );
+        eq(G_J, '会话可解析时 summary 走 200', noDb.status, 200);
+        check(G_J, 'summary 返回 ok 字段', typeof noDb.body.ok === 'boolean', JSON.stringify(noDb.body));
+        // 顶层 `unattributed` 是全局口径，必须由 HTTP 真的给出来：只在测试里被调用的
+        // 导出等于丢进黑洞（P1-2）。它必须与 session 并列存在于同一个响应里。
+        check(G_J, 'summary 顶层带全局 unattributed 数字',
+          typeof noDb.body.unattributed === 'number', JSON.stringify(noDb.body.unattributed));
+        check(G_J, 'summary 带 session 快照',
+          noDb.body.session !== null && typeof noDb.body.session === 'object', JSON.stringify(noDb.body.session));
+        eq(G_J, '单会话快照的 unattributed 恒为 0（D1 契约）', noDb.body.session.unattributed, 0);
+
+        // 客户端与 patch 契约：dsh.client 声明、files 白名单、patch 里的统计行。
+        const pkgJ = JSON.parse(readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+        eq(G_J, 'dsh.client.platform 为 web', pkgJ.dsh?.client?.platform, 'web');
+        check(G_J, 'dsh.client.inject 含 locale',
+          Array.isArray(pkgJ.dsh?.client?.inject) && pkgJ.dsh.client.inject.includes('@deepseek-ai/dsh-client-locale'),
+          JSON.stringify(pkgJ.dsh?.client));
+        check(G_J, 'dsh.client.inject 不声明未安装的包（只保留 locale）',
+          Array.isArray(pkgJ.dsh?.client?.inject) && pkgJ.dsh.client.inject.length === 1,
+          JSON.stringify(pkgJ.dsh?.client?.inject));
+        eq(G_J, 'exports 暴露 ./client', pkgJ.exports?.['./client'], './client/client.js');
+        check(G_J, 'files 白名单包含 lib 与 client',
+          pkgJ.files.includes('lib') && pkgJ.files.includes('client'), JSON.stringify(pkgJ.files));
+        const patchJ = readFileSync(path.join(ROOT, 'cordis.patch.yml'), 'utf8');
+        check(G_J, 'patch 插入 rtk-stats 行', patchJ.includes('id: rtk-stats'), '');
+        check(G_J, 'rtk-stats 指向 lib/stats-plugin.js',
+          patchJ.includes('dsh-pwsh-rtk-rewrite/lib/stats-plugin.js'), '');
+        const clientSrc = readFileSync(path.join(ROOT, 'client', 'client.js'), 'utf8');
+        check(G_J, '客户端注册 conversation.composer.dock 席位',
+          clientSrc.includes('conversation.composer.dock'), '');
+        check(G_J, '客户端 API 前缀与 lib/http.js 一致',
+          clientSrc.includes('/rtk-stats/api')
+          && readFileSync(path.join(ROOT, 'lib', 'stats-plugin.js'), 'utf8').includes('/rtk-stats/api'), '');
+      }
+
+      // ─────────── K. 客户端读数模块（composer dock 席位） ───────────
+      // 客户端文件是宿主 __ModuleLoader__ 形态的单文件模块：没有 window 就没有
+      // 加载入口，所以这里临时造 window/document 两个最小替身，跑完即还原。
+      // 断言只覆盖注册契约与软失败——组件渲染属于浏览器场景，不在这里假装。
+      const G_K = 'K. 客户端读数模块';
+      {
+        const clientPath = path.join(ROOT, 'client', 'client.js');
+        const clientSrc = readFileSync(clientPath, 'utf8');
+        const savedWindow = globalThis.window;
+        const savedDocument = globalThis.document;
+        const styles = [];
+        let loaded = null;
+        try {
+          globalThis.document = {
+            head: { appendChild: (el) => styles.push(el) },
+            getElementById: () => null,
+            createElement: () => ({ id: '', textContent: '' }),
+          };
+          globalThis.window = { __ModuleLoader__: { load: (entry) => { loaded = entry; } } };
+          new Function(clientSrc)();
+
+          eq(G_K, '模块 id 是包名', loaded?.id, 'dsh-pwsh-rtk-rewrite');
+          eq(G_K, '模块经 __ModuleLoader__.load 注册', typeof loaded?.factory, 'function');
+
+          const reactStub = {
+            createElement: (...args) => ({ args }),
+            useState: (init) => [init, () => {}],
+            useEffect: () => {},
+          };
+          const requireStub = (name) => {
+            if (name === 'react') return reactStub;
+            throw new Error('unexpected require: ' + name);
+          };
+          const clientExports = loaded.factory(requireStub);
+          eq(G_K, 'exports.apply 是函数', typeof clientExports.apply, 'function');
+          eq(G_K, 'exports.inject 只声明 slots 与 locale',
+            JSON.stringify(clientExports.inject), JSON.stringify(['slots', 'locale']));
+
+          const registrations = [];
+          const fakeCtx = {
+            locale: null,
+            slots: {
+              inject: (name, fn) => { registrations.push({ kind: 'inject', name }); return fn(); },
+              register: (opts, comp) => {
+                registrations.push({ kind: 'register', name: opts.name, id: opts.id, order: opts.order, comp: typeof comp });
+                return () => {};
+              },
+            },
+            effect: (fn, label) => { registrations.push({ kind: 'effect', label }); return fn(); },
+          };
+          clientExports.apply(fakeCtx);
+
+          const dock = registrations.find((r) => r.kind === 'register');
+          eq(G_K, '注册到 conversation.composer.dock 席位', dock?.name, 'conversation.composer.dock');
+          eq(G_K, '席位条目 id 为 rtk-stats', dock?.id, 'rtk-stats');
+          eq(G_K, 'order 排宿主自带统计（0）之后', dock?.order, 5);
+          eq(G_K, '注册的是函数组件', dock?.comp, 'function');
+          check(G_K, '注册包在 slots.inject 内（等席位就绪）',
+            registrations.some((r) => r.kind === 'inject' && r.name === 'conversation.composer.dock'),
+            JSON.stringify(registrations.map((r) => r.kind + ':' + (r.name || r.label))));
+          check(G_K, '注册包在 ctx.effect 内（插件卸载可注销）',
+            registrations.some((r) => r.kind === 'effect'), JSON.stringify(registrations.map((r) => r.kind)));
+          eq(G_K, '样式只注入一次', styles.length, 1);
+
+          // 缺 slots 的宿主（老内核）必须软失败：抛出去会连累整条 apply 链。
+          let threw = null;
+          try { clientExports.apply({ effect: () => {}, locale: null }); } catch (error) { threw = error; }
+          eq(G_K, '宿主缺 slots 时不抛（软失败）', threw, null);
+        } finally {
+          globalThis.window = savedWindow;
+          globalThis.document = savedDocument;
+        }
+      }
+
+      // ─────────── L. 会话统计（按会话记账 + 子代理上溯 + HTTP 契约） ───────────
+      // 台账是模块级单例（lib/session-stats.js 的 Map），所以每个子块开头都
+      // resetSessionStats()，并用互不相同的 sessionId 隔离；不依赖块间顺序。
+      // 不碰真 rtk：改写分支用假 rtk（FAKE_RTK_BIN + 假 dsh 执行器），旁路分支
+      // 直接喂假 exec 给 tools/pre-execute 监听器。因此 FAST 与全量模式都跑。
+      const G_L = 'L. 会话统计';
+      {
+        const ledger = await import(pathToFileURL(path.join(ROOT, 'lib', 'session-stats.js')).href);
+        const noSessions = { get: () => undefined };
+        const snapOf = (sessionId, ctx) => ledger.sessionSnapshot(ctx ?? noSessions, sessionId);
+
+        // ---- L1 导出契约与两类计数 ----
+        eq(G_L, '导出 recordRewrite', typeof ledger.recordRewrite, 'function');
+        eq(G_L, '导出 recordBypass', typeof ledger.recordBypass, 'function');
+        eq(G_L, '导出 resolveRootSessionId', typeof ledger.resolveRootSessionId, 'function');
+        eq(G_L, '导出 sessionSnapshot', typeof ledger.sessionSnapshot, 'function');
+        eq(G_L, '取不到会话键时的兜底桶名是 unknown', ledger.UNKNOWN_SESSION, 'unknown');
+
+        ledger.resetSessionStats();
+        eq(G_L, 'resetSessionStats 清空全部桶', ledger.sessionBucketCount(), 0);
+        eq(G_L, 'recordRewrite 返回 true',
+          ledger.recordRewrite('L-basic', { from: 'git status', to: 'rtk git status', workdir: 'D:/Code/x' }), true);
+        eq(G_L, 'recordBypass 返回 true',
+          ledger.recordBypass('L-basic', { command: 'ls -la', workdir: 'D:/Code/x', tool: 'ops_bash' }), true);
+
+        const basic = snapOf('L-basic');
+        eq(G_L, '两类计数分别累计（rewritten/bypassed）', basic.rewritten + '/' + basic.bypassed, '1/1');
+        eq(G_L, 'commands = rewritten + bypassed', basic.commands, 2);
+        eq(G_L, 'entries 条数等于记账次数', basic.entries.length, 2);
+        eq(G_L, 'entries 保留 kind', basic.entries.map((e) => e.kind).join(','), 'rewritten,bypassed');
+        eq(G_L, 'rewritten 条目 from/to 原样保存',
+          basic.entries[0].from + '|' + basic.entries[0].to, 'git status|rtk git status');
+        eq(G_L, 'rewritten 条目 tool 固定为 ctx.shell', basic.entries[0].tool, 'ctx.shell');
+        eq(G_L, 'bypassed 条目 to 为空（从未被改写）', basic.entries[1].to, '');
+        eq(G_L, 'bypassed 条目记录工具名', basic.entries[1].tool, 'ops_bash');
+        eq(G_L, '条目带原始 sessionId', basic.entries[0].sessionId, 'L-basic');
+        eq(G_L, '本会话自身条目 subagent 为 false', basic.entries.every((e) => e.subagent === false), true);
+        eq(G_L, '条目带 at 时间戳', typeof basic.entries[0].at, 'number');
+        eq(G_L, '会话条目不含 saved 字段（会话口径只给次数）',
+          Object.prototype.hasOwnProperty.call(basic.entries[0], 'saved'), false);
+        eq(G_L, '其它会话看不到本会话的条目', snapOf('L-other').commands, 0);
+
+        // ---- L2 会话键兜底（空串 / undefined / null 全落 unknown） ----
+        ledger.resetSessionStats();
+        ledger.recordRewrite('', { from: 'a', to: 'rtk a' });
+        ledger.recordBypass(undefined, { command: 'b', tool: 'ops_bash' });
+        ledger.recordRewrite(null, { from: 'c', to: 'rtk c' });
+        const unknownSnap = snapOf('unknown');
+        eq(G_L, '空串会话键落 unknown 桶', unknownSnap.rewritten, 2);
+        eq(G_L, 'undefined 会话键落 unknown 桶', unknownSnap.bypassed, 1);
+        eq(G_L, 'unknown 桶 commands 汇总', unknownSnap.commands, 3);
+        eq(G_L, 'unknown 桶条目也标 subagent:false', unknownSnap.entries.every((e) => e.subagent === false), true);
+        eq(G_L, '具体会话不会把 unknown 桶算进自己', snapOf('L-nobody').commands, 0);
+        // D1 已修（lead 修于 lib/session-stats.js）：单会话快照不得包含任何无法证明
+        // 属于它的条目。unknown 桶连会话 id 都没有，既不算给任何人，也不冒充「本会话
+        // 有未归因条目」。这两条断言锁修复后的契约，回退会立刻变红。
+        eq(G_L, 'unknown 桶不串进任意会话的 unattributed（D1 修复）', snapOf('L-nobody').unattributed, 0);
+        eq(G_L, 'unknown 桶自己查询时能看到自己的条目', unknownSnap.unattributed, 0);
+
+        // 正向对照：别的会话只要能解析成别的根，就一条都不串进来。
+        const twoRoots = {
+          get: (n) => n === 'sessions'
+            ? { get: (id) => ({ header: { id, origin: 'main', delegationDepth: 0 } }) }
+            : undefined,
+        };
+        ledger.recordBypass('L-root-other', { command: 'z', tool: 'ops_bash' });
+        eq(G_L, '已解析成别的根的会话不串进本会话', snapOf('L-nobody', twoRoots).unattributed, 0);
+        eq(G_L, '已解析成别的根的会话也不计入 commands', snapOf('L-nobody', twoRoots).commands, 0);
+
+        // ---- L3 父子上溯与 unattributed ----
+        ledger.resetSessionStats();
+        const ROOT_SID = 'session-root-L';
+        const CHILD_SID = 'uuid-child-L';
+        const GRAND_SID = 'uuid-grand-L';
+        const headerMap = {
+          [ROOT_SID]: { id: ROOT_SID, origin: 'main', delegationDepth: 0 },
+          [CHILD_SID]: { id: CHILD_SID, origin: 'subagent', parentSession: ROOT_SID, delegationDepth: 1 },
+          [GRAND_SID]: { id: GRAND_SID, origin: 'subagent', parentSession: CHILD_SID, delegationDepth: 2 },
+        };
+        const sessionsCtx = {
+          get: (name) => name === 'sessions'
+            ? { get: (id) => headerMap[id] ? { header: headerMap[id] } : undefined }
+            : undefined,
+        };
+        eq(G_L, '子会话一跳上溯到根会话', ledger.resolveRootSessionId(sessionsCtx, CHILD_SID).id, ROOT_SID);
+        eq(G_L, '孙会话两跳上溯到根会话', ledger.resolveRootSessionId(sessionsCtx, GRAND_SID).id, ROOT_SID);
+        eq(G_L, '上溯成功时 resolved 为 true', ledger.resolveRootSessionId(sessionsCtx, GRAND_SID).resolved, true);
+        eq(G_L, '根会话自身 resolved 为 true', ledger.resolveRootSessionId(sessionsCtx, ROOT_SID).resolved, true);
+        eq(G_L, '空会话 id 直接判不可解析',
+          JSON.stringify(ledger.resolveRootSessionId(sessionsCtx, '')), JSON.stringify({ id: '', resolved: false }));
+        eq(G_L, '会话不存在时不猜父会话',
+          JSON.stringify(ledger.resolveRootSessionId(sessionsCtx, 'ghost-L')),
+          JSON.stringify({ id: 'ghost-L', resolved: false }));
+        eq(G_L, '无 sessions 服务时 resolved 为 false',
+          ledger.resolveRootSessionId(noSessions, CHILD_SID).resolved, false);
+        eq(G_L, 'sessions 服务抛异常时不向上抛',
+          ledger.resolveRootSessionId({ get: () => { throw new Error('no sessions'); } }, CHILD_SID).resolved, false);
+
+        ledger.recordRewrite(ROOT_SID, { from: 'a', to: 'rtk a' });
+        ledger.recordRewrite(CHILD_SID, { from: 'b', to: 'rtk b' });
+        ledger.recordBypass(GRAND_SID, { command: 'c', tool: 'ops_bash' });
+        ledger.recordBypass('ghost-L', { command: 'd', tool: 'ops_bash' });
+
+        const rootSnap = ledger.sessionSnapshot(sessionsCtx, ROOT_SID);
+        eq(G_L, '子/孙会话记录并入根会话（commands）', rootSnap.commands, 3);
+        eq(G_L, '并入后 rewritten/bypassed 分别正确', rootSnap.rewritten + '/' + rootSnap.bypassed, '2/1');
+        eq(G_L, 'subagents 统计并入的子会话个数', rootSnap.subagents, 2);
+        eq(G_L, '子会话条目带 subagent:true', rootSnap.entries.filter((e) => e.subagent).length, 2);
+        eq(G_L, '根会话自身条目 subagent:false', rootSnap.entries.filter((e) => !e.subagent).length, 1);
+        eq(G_L, '子会话条目保留原始子会话 id（不就地改写）',
+          rootSnap.entries.filter((e) => e.subagent).every((e) => e.sessionId !== ROOT_SID), true);
+        eq(G_L, '裸 uuid 子会话能并入带前缀的根会话（不做前缀假设）', rootSnap.subagents, 2);
+        // 上溯失败的具名桶同样不串进本会话（D1 的另一半）：它是个具体会话，只是不知道
+        // 挂在哪，无法证明与本会话相关就不能计入本会话的任何字段。
+        eq(G_L, '上溯失败的桶不串进本会话的 unattributed（D1 修复）', rootSnap.unattributed, 0);
+        eq(G_L, '上溯失败的桶仍可在全局口径里被数到', ledger.globalUnattributed(sessionsCtx), 1);
+        eq(G_L, 'unattributed 不计入 commands', rootSnap.commands, 3);
+
+        // ---- L4 深度防环 ----
+        ledger.resetSessionStats();
+        let cycCalls = 0;
+        const cycCtx = {
+          get: (name) => name === 'sessions' ? {
+            get: (id) => {
+              cycCalls += 1;
+              if (id !== 'CYC-A' && id !== 'CYC-B') return undefined;
+              return { header: { id, origin: 'subagent', parentSession: id === 'CYC-A' ? 'CYC-B' : 'CYC-A', delegationDepth: 1 } };
+            },
+          } : undefined,
+        };
+        const cycStart = Date.now();
+        const cycResult = ledger.resolveRootSessionId(cycCtx, 'CYC-A');
+        const cycMs = Date.now() - cycStart;
+        eq(G_L, 'A→B→A 环在上溯深度上限内终止', cycResult.resolved, false);
+        check(G_L, '环上溯最多查询 10 次（MAX_ROOT_DEPTH）', cycCalls <= 10, 'getCalls=' + cycCalls);
+        check(G_L, '环上溯不挂死（耗时 < 1000ms）', cycMs < 1000, cycMs + 'ms');
+        let selfCalls = 0;
+        const selfResult = ledger.resolveRootSessionId({
+          get: (n) => n === 'sessions'
+            ? {
+              get: (id) => {
+                selfCalls += 1;
+                return id === 'SELF' ? { header: { id: 'SELF', origin: 'subagent', parentSession: 'SELF', delegationDepth: 1 } } : undefined;
+              },
+            }
+            : undefined,
+        }, 'SELF');
+        eq(G_L, '自环（parentSession 等于自己）立即终止',
+          JSON.stringify(selfResult), JSON.stringify({ id: 'SELF', resolved: false }));
+        eq(G_L, '自环只查询 1 次（靠 parent === current 短路，不靠深度上限兜底）', selfCalls, 1);
+
+        // origin 判定：只有 origin === 'subagent' 的会话才上溯。delegationDepth 非 0
+        // 但 origin 不是 subagent（fork / 分支会话）必须当根，否则会把别人的会话吞进来。
+        const forkCtx = {
+          get: (n) => n === 'sessions'
+            ? {
+              get: (id) => id === 'FORK'
+                ? { header: { id: 'FORK', origin: 'main', parentSession: 'OTHER-ROOT', delegationDepth: 3 } }
+                : { header: { id: 'OTHER-ROOT', origin: 'main', delegationDepth: 0 } },
+            }
+            : undefined,
+        };
+        eq(G_L, 'origin 不是 subagent 的会话不上溯（fork 当根）',
+          JSON.stringify(ledger.resolveRootSessionId(forkCtx, 'FORK')),
+          JSON.stringify({ id: 'FORK', resolved: true }));
+        eq(G_L, 'delegationDepth 0 视为根（即便 origin 是 subagent）',
+          JSON.stringify(ledger.resolveRootSessionId({
+            get: (n) => n === 'sessions'
+              ? { get: (id) => id === 'D0' ? { header: { id: 'D0', origin: 'subagent', parentSession: 'P', delegationDepth: 0 } } : undefined }
+              : undefined,
+          }, 'D0')),
+          JSON.stringify({ id: 'D0', resolved: true }));
+
+        // ---- L5 明细环形上限（每会话 500 条） ----
+        ledger.resetSessionStats();
+        const CAP_SID = 'L-cap';
+        for (let i = 0; i < 501; i += 1) ledger.recordBypass(CAP_SID, { command: 'c' + i, tool: 'ops_bash' });
+        const capSnap = snapOf(CAP_SID);
+        eq(G_L, '明细上限 500 条（超出淘汰最旧）', capSnap.entries.length, 500);
+        eq(G_L, '计数是累计值，不受明细窗口裁剪', capSnap.bypassed, 501);
+        eq(G_L, '淘汰的是最旧一条（首条变成 c1）', capSnap.entries[0].from, 'c1');
+        eq(G_L, '保留的是最新一条（末条是 c500）', capSnap.entries[capSnap.entries.length - 1].from, 'c500');
+        eq(G_L, '明细按时间升序排列',
+          capSnap.entries.every((e, i) => i === 0 || capSnap.entries[i - 1].at <= e.at), true);
+
+        // ---- L6 会话桶上限（进程内最多 64 个会话） ----
+        ledger.resetSessionStats();
+        for (let i = 0; i < 70; i += 1) ledger.recordRewrite('L-multi-' + i, { from: 'x', to: 'rtk x' });
+        eq(G_L, '会话桶上限 64', ledger.sessionBucketCount(), 64);
+        eq(G_L, '最早创建的桶被淘汰', snapOf('L-multi-0').rewritten, 0);
+        eq(G_L, '最新的桶仍在', snapOf('L-multi-69').rewritten, 1);
+
+        // ---- L7 记账失败必须自吞（不影响执行链路） ----
+        ledger.resetSessionStats();
+        eq(G_L, 'recordRewrite 遇到会抛异常的 facts 返回 false 而不抛',
+          ledger.recordRewrite('L-boom', { from: { toString() { throw new Error('facts boom'); } }, to: 'rtk x' }), false);
+        eq(G_L, '记账失败时不留下桶（对象字面量先求值）', ledger.sessionBucketCount(), 0);
+        eq(G_L, 'recordBypass 遇到会抛异常的 command 返回 false',
+          ledger.recordBypass('L-boom', { command: { toString() { throw new Error('cmd boom'); } } }), false);
+
+        // ---- L8 改写链路：只有真改写才记账（假 rtk + 假 dsh 执行器） ----
+        const { executor: L_EX } = await loadExecutor(FAKE_RTK_BIN);
+        const EXEC_SID = 'session-L-exec';
+        const specOf = (command, env) => (env === undefined
+          ? { command, workdir: 'D:/Code/DSH-Rtk-rewrite' }
+          : { command, workdir: 'D:/Code/DSH-Rtk-rewrite', dshEnv: env });
+
+        ledger.resetSessionStats();
+        eq(G_L, '改写成功（exit 3）→ 命令被改写',
+          await executedCommand(L_EX, specOf('git status', { DSH_SESSION_ID: EXEC_SID }), 'exit3'), 'rtk git status');
+        const execSnap = snapOf(EXEC_SID);
+        eq(G_L, '改写成功记 1 条 rewritten', execSnap.rewritten, 1);
+        // 条目缺失时取值不抛：让断言变红并报出实际内容，而不是让整套测试崩在这里
+        // （崩了会连累后面所有组的断言，回归报告看不出真正原因）。
+        const execEntry = execSnap.entries[0] ?? {};
+        eq(G_L, '改写条目的 from/to 是真实命令对',
+          execEntry.from + '|' + execEntry.to, 'git status|rtk git status');
+        eq(G_L, '改写条目 tool 是 ctx.shell', execEntry.tool, 'ctx.shell');
+
+        ledger.resetSessionStats();
+        eq(G_L, 'exit 1（无等价）→ 原样执行',
+          await executedCommand(L_EX, specOf('git status', { DSH_SESSION_ID: EXEC_SID }), 'exit1'), 'git status');
+        eq(G_L, 'exit 1 不记账', snapOf(EXEC_SID).commands, 0);
+
+        ledger.resetSessionStats();
+        eq(G_L, '恒等回吐（rewritten 等于 command）→ 命令文本不变',
+          await executedCommand(L_EX, specOf('git status', { DSH_SESSION_ID: EXEC_SID }), 'identity'), 'git status');
+        eq(G_L, '恒等回吐不记账', snapOf(EXEC_SID).commands, 0);
+
+        ledger.resetSessionStats();
+        await executedCommand(L_EX, specOf('rtk git status', { DSH_SESSION_ID: EXEC_SID }), 'exit3');
+        eq(G_L, 'rtk 自身调用早退且不记账（递归防护）', snapOf(EXEC_SID).commands, 0);
+
+        ledger.resetSessionStats();
+        await executedCommand(L_EX, specOf('git status'), 'exit3');
+        eq(G_L, 'dshEnv 缺失 → 落 unknown 桶', snapOf('unknown').rewritten, 1);
+
+        ledger.resetSessionStats();
+        await executedCommand(L_EX, specOf('git status', {}), 'exit3');
+        eq(G_L, 'dshEnv 里没有 DSH_SESSION_ID → 落 unknown 桶', snapOf('unknown').rewritten, 1);
+
+        ledger.resetSessionStats();
+        await executedCommand(L_EX, specOf('git status', { DSH_SESSION_ID: 42 }), 'exit3');
+        eq(G_L, '会话键不是字符串 → 落 unknown 桶', snapOf('unknown').rewritten, 1);
+
+        // 记账路径抛异常时，命令必须照常执行（记账是纯旁路）。
+        ledger.resetSessionStats();
+        const boomEnv = {};
+        Object.defineProperty(boomEnv, 'DSH_SESSION_ID', {
+          enumerable: true,
+          get() { throw new Error('ledger boom'); },
+        });
+        const boomRun = await runExecute(L_EX, specOf('git status', boomEnv));
+        eq(G_L, '记账抛异常时命令仍被改写执行',
+          boomRun.specs.length ? boomRun.specs[boomRun.specs.length - 1].command : '(从未执行)', 'rtk git status');
+        eq(G_L, '记账抛异常不向上抛', boomRun.thrown, null);
+        check(G_L, '记账抛异常被 warn 吞掉并留痕',
+          boomRun.warn.some((w) => w.indexOf('session stats skipped') !== -1), JSON.stringify(boomRun.warn));
+        eq(G_L, '记账抛异常时不产生条目', snapOf('unknown').commands, 0);
+
+        // ---- L9 绕过 ctx.shell 的旁路记账（tools/pre-execute） ----
+        const plugin = await import(pathToFileURL(path.join(ROOT, 'lib', 'stats-plugin.js')).href);
+        eq(G_L, 'BYPASS_SHELL_TOOLS 只含 ops_bash',
+          JSON.stringify([...plugin.BYPASS_SHELL_TOOLS]), JSON.stringify(['ops_bash']));
+        eq(G_L, 'ROUTE_PREFIX 与 client 一致', plugin.ROUTE_PREFIX, '/rtk-stats/api');
+
+        const hooks = [];
+        plugin.apply({
+          effect: (fn) => { fn(); return () => {}; },
+          on: (name, fn) => { hooks.push({ name, fn }); return () => {}; },
+          inject: () => {},
+        });
+        eq(G_L, '注册了一个 tools/pre-execute 监听', hooks.length, 1);
+        eq(G_L, '监听挂在 tools/pre-execute', hooks[0] && hooks[0].name, 'tools/pre-execute');
+
+        const fire = async (exec) => {
+          let nexted = 0;
+          const decision = await hooks[0].fn(exec, () => { nexted += 1; return Promise.resolve({ kind: 'allow' }); });
+          return { decision, nexted };
+        };
+        const agentOf = (sessionId) => ({ session: { header: { id: sessionId } } });
+        const BYPASS_SID = 'session-L-bypass';
+
+        ledger.resetSessionStats();
+        const fired = await fire({ name: 'ops_bash', arguments: { command: 'git status', workdir: 'D:/x' }, agent: agentOf(BYPASS_SID) });
+        eq(G_L, 'ops_bash 记账后仍放行（不改任何决策）', fired.decision && fired.decision.kind, 'allow');
+        eq(G_L, '监听永远调用 next()', fired.nexted, 1);
+        const bypassSnap = snapOf(BYPASS_SID);
+        eq(G_L, 'ops_bash 记 bypassed', bypassSnap.bypassed, 1);
+        eq(G_L, '旁路条目 from 是命令文本', bypassSnap.entries[0].from, 'git status');
+        eq(G_L, '旁路条目 tool 是 ops_bash', bypassSnap.entries[0].tool, 'ops_bash');
+        eq(G_L, '旁路条目不进 rewritten', bypassSnap.rewritten, 0);
+
+        // 白名单反向判：走 ctx.shell 的官方工具名绝不能进 bypassed（否则与 rewritten 双重计数）
+        await fire({ name: 'pwsh', arguments: { command: 'git status' }, agent: agentOf(BYPASS_SID) });
+        await fire({ name: 'pwsh_persistent', arguments: { command: 'git status' }, agent: agentOf(BYPASS_SID) });
+        await fire({ name: 'Bash', arguments: { command: 'git status' }, agent: agentOf(BYPASS_SID) });
+        eq(G_L, '官方 pwsh / pwsh_persistent / Bash 都不进 bypassed', snapOf(BYPASS_SID).bypassed, 1);
+
+        await fire({ name: 'ops_bash', arguments: { script_path: 'C:/tmp/a.sh' }, agent: agentOf(BYPASS_SID) });
+        const scriptSnap = snapOf(BYPASS_SID);
+        eq(G_L, 'script_path 形态记作 [script] <path>',
+          scriptSnap.entries[scriptSnap.entries.length - 1].from, '[script] C:/tmp/a.sh');
+        eq(G_L, 'script_path 形态也计数', scriptSnap.bypassed, 2);
+
+        // 嵌套 dispatch：run_code 内部调 ops_bash 时 exec.parent 存在，同样要记账。
+        ledger.resetSessionStats();
+        const NESTED_SID = 'session-L-nested';
+        const nestedFired = await fire({
+          name: 'ops_bash',
+          arguments: { command: 'ls -la' },
+          agent: agentOf(NESTED_SID),
+          parent: { id: 'exec-run-code-1', name: 'run_code' },
+        });
+        eq(G_L, '嵌套 dispatch（exec.parent 存在）也记账', snapOf(NESTED_SID).bypassed, 1);
+        eq(G_L, '嵌套 dispatch 仍放行', nestedFired.decision && nestedFired.decision.kind, 'allow');
+
+        ledger.resetSessionStats();
+        await fire({ name: 'ops_bash', arguments: { command: 'x' } });
+        eq(G_L, 'exec.agent 缺失 → 落 unknown 桶', snapOf('unknown').bypassed, 1);
+
+        ledger.resetSessionStats();
+        const undefinedFired = await fire(undefined);
+        eq(G_L, 'exec 为 undefined 时不抛且照常 next', undefinedFired.nexted, 1);
+        eq(G_L, 'exec 为 undefined 时不记账', ledger.sessionBucketCount(), 0);
+
+        ledger.resetSessionStats();
+        const nullArgsFired = await fire({ name: 'ops_bash', arguments: null, agent: agentOf('L-nullargs') });
+        eq(G_L, 'arguments 为 null 时不抛', nullArgsFired.nexted, 1);
+        eq(G_L, 'arguments 为 null 时仍记一条', snapOf('L-nullargs').bypassed, 1);
+        eq(G_L, '命令文本为空串（不猜）', snapOf('L-nullargs').entries[0].from, '');
+
+        // ---- L10 HTTP 契约：新增 session 字段，旧字段一个不少 ----
+        const httpL = await import(pathToFileURL(path.join(ROOT, 'lib', 'http.js')).href);
+        const callStatsRoute = async (req, ctx) => {
+          const out = { statusCode: 0, headers: {}, body: '' };
+          const res = {
+            get statusCode() { return out.statusCode; },
+            set statusCode(v) { out.statusCode = v; },
+            setHeader(k, v) { out.headers[k.toLowerCase()] = v; },
+            end(b) { out.body = b === undefined ? '' : String(b); },
+            get headersSent() { return out.body !== ''; },
+          };
+          await httpL.handleStatsRequest(req, res, ctx);
+          let parsed = null;
+          try { parsed = JSON.parse(out.body); } catch { parsed = null; }
+          return { status: out.statusCode, body: parsed, headers: out.headers };
+        };
+
+        ledger.resetSessionStats();
+        const HTTP_SID = 'session-L-http';
+        ledger.recordRewrite(HTTP_SID, { from: 'git status', to: 'rtk git status', workdir: 'D:/Code/DSH-Rtk-rewrite' });
+        ledger.recordBypass(HTTP_SID, { command: 'ls', tool: 'ops_bash' });
+
+        const summaryRes = await callStatsRoute(
+          { method: 'GET', url: '/rtk-stats/api/summary?sessionId=' + HTTP_SID, headers: {} }, noSessions);
+        eq(G_L, 'summary 仍返回 200', summaryRes.status, 200);
+        eq(G_L, 'summary 保留 ok 字段', typeof summaryRes.body.ok, 'boolean');
+        eq(G_L, 'summary 保留 db 字段', Object.prototype.hasOwnProperty.call(summaryRes.body, 'db'), true);
+        check(G_L, 'ok:true 时 total 与 project 字段都在',
+          summaryRes.body.ok !== true
+            || (Object.prototype.hasOwnProperty.call(summaryRes.body, 'total')
+              && Object.prototype.hasOwnProperty.call(summaryRes.body, 'project')),
+          JSON.stringify(Object.keys(summaryRes.body)));
+        eq(G_L, 'summary 新增 session 字段', typeof summaryRes.body.session, 'object');
+        // session 缺失时取值不抛（同上：断言转红而非整套崩）。
+        const sessionBody = summaryRes.body.session ?? {};
+        const firstEntry = (sessionBody.entries ?? [])[0] ?? {};
+        eq(G_L, 'session.commands = rewritten + bypassed', sessionBody.commands, 2);
+        eq(G_L, 'session 明细带 sessionId', firstEntry.sessionId, HTTP_SID);
+        eq(G_L, 'session 明细带 subagent 标记', firstEntry.subagent, false);
+        eq(G_L, 'session 不带 token 口径（无 saved 字段）',
+          Object.prototype.hasOwnProperty.call(sessionBody, 'saved'), false);
+
+        const noSidRes = await callStatsRoute({ method: 'GET', url: '/rtk-stats/api/summary', headers: {} }, noSessions);
+        const noSidSession = noSidRes.body.session ?? {};
+        eq(G_L, 'sessionId 缺失时 session.id 为空串', noSidSession.id, '');
+        eq(G_L, 'sessionId 缺失时 commands 为 0', noSidSession.commands, 0);
+        eq(G_L, 'sessionId 缺失时 entries 为空数组', (noSidSession.entries ?? []).length, 0);
+
+
+        const healthRes = await callStatsRoute({ method: 'GET', url: '/rtk-stats/api/health', headers: {} }, noSessions);
+        eq(G_L, 'health 仍只回 ok（未掺 session）',
+          Object.prototype.hasOwnProperty.call(healthRes.body, 'session'), false);
+      }
+
+      // ─────────── M. ops_bash 改写桥（spawn 包装：判据 / 同步契约 / 兜底 / 幂等还原 / 协调） ───────────
+      // lib/spawn-rewrite.js 在模块加载时固化 RTK_BIN，因此用带 cache-busting
+      // query 的动态 import 拿两份实例：SR_FAKE（假 rtk，FAKE_SCENARIO 控制退出码）
+      // 与 SR_MISSING（RTK_BIN 指向不存在的路径）。两份实例与其它组共享同一个
+      // lib/session-stats.js 单例（模块 URL 相同），每个子块用 resetSessionStats()
+      // + 互不相同的 sessionId 隔离。全程不碰真 rtk，FAST 与全量模式都跑。
+      const G_M = 'M. ops_bash 改写桥';
+      {
+        const ledgerM = await import(pathToFileURL(path.join(ROOT, 'lib', 'session-stats.js')).href);
+        const loadSR = async (rtkBin) => {
+          process.env.RTK_BIN = rtkBin;
+          const url = pathToFileURL(path.join(ROOT, 'lib', 'spawn-rewrite.js')).href + '?sr=' + (++loadSeq);
+          return await import(url);
+        };
+        const SR_FAKE = await loadSR(FAKE_RTK_BIN);
+        const SR_MISSING = await loadSR(MISSING_RTK_BIN);
+        delete process.env.RTK_BIN;
+        const noSessionsM = { get: () => undefined };
+        const snapOfM = (sessionId) => ledgerM.sessionSnapshot(noSessionsM, sessionId);
+        const silent = { log: () => {}, warn: () => {} };
+        const makeService = () => {
+          const calls = [];
+          return {
+            calls,
+            spawn(spec) { calls.push(spec); return { done: Promise.resolve({ exitCode: 0, signal: null }), collected: {} }; },
+          };
+        };
+        const run = (svc, spec) => {
+          const before = svc.calls.length;
+          let thrown = null;
+          let handle;
+          try { handle = svc.spawn(spec); } catch (error) { thrown = error; }
+          return { thrown, handle, last: svc.calls.length > before ? svc.calls[svc.calls.length - 1] : null };
+        };
+        // dsh-ops command 模式的 spec 形状（T1 probe3/probe5 取证）。
+        const userSpec = (command, sessionId, overrides) => ({
+          argv: ['C:/Program Files/Git/bin/bash.exe', '-c', command],
+          cwd: 'D:/Code/DSH-Rtk-rewrite',
+          stdio: { stdin: { data: '' }, stdout: { spill: { maxBytes: 1 } }, stderr: {} },
+          graceMs: 3000,
+          env: sessionId === undefined ? { DSH_SHELL: '1' } : { DSH_SHELL: '1', DSH_SESSION_ID: sessionId },
+          ...(overrides ?? {}),
+        });
+
+        // ---- M1 判据三段式：用户命令 vs 五个基础设施 spawn ----
+        ledgerM.resetSessionStats();
+        process.env.FAKE_SCENARIO = 'exit3';
+        const svcJ = makeService();
+        const undoJ = SR_FAKE.patchSubprocessSpawn(svcJ, silent);
+        const user = run(svcJ, userSpec('git status', 'M-user'));
+        eq(G_M, '用户命令命中判据 → 尾部命令被改写', user.last ? user.last.argv.at(-1) : '(未透传)', 'rtk git status');
+        eq(G_M, '改写后 cwd/graceMs/argv 头部原样透传',
+          user.last.cwd + '|' + user.last.graceMs + '|' + user.last.argv[0],
+          'D:/Code/DSH-Rtk-rewrite|3000|C:/Program Files/Git/bin/bash.exe');
+        eq(G_M, '改写记进 spec.env 指定的会话', snapOfM('M-user').rewritten, 1);
+        check(G_M, 'spawn 同步返回 handle（非 thenable）',
+          !!user.handle && typeof user.handle.then !== 'function');
+        check(G_M, 'handle.done 是 Promise（SubprocessHandle 形状未被破坏）',
+          !!user.handle && user.handle.done instanceof Promise);
+        const infraSpecs = {
+          'wsl-worker': { argv: ['C:/wsl.exe', '-d', 'Ubuntu', '-e', '/init', 'worker'], stdio: { stdin: 'ignore', stdout: 'pipe' }, env: { WSLENV: 'x' } },
+          'result-storage': { argv: ['node', '--max-old-space-size=512', 'storage.js', '--compact'], stdio: { stdin: 'ignore', stdout: 'pipe' }, env: {} },
+          'runtime-host': { argv: ['node', 'runtime-host.js', '--socket', '//./pipe/x'], stdio: { stdin: 'ignore', stdout: 'pipe' }, env: {} },
+          'files(exchange)': { argv: ['tar', '-cf', '-', '-C', 'D:/x', 'src'], stdio: { stdin: { data: '' }, stdout: 'pipe' }, env: {} },
+          'jobs(exchange)': { argv: ['bash', '-c', 'bg-worker'], stdio: { stdin: { data: '' }, stdout: { spill: { maxBytes: 1 } } }, env: {} },
+        };
+        for (const [name, infra] of Object.entries(infraSpecs)) {
+          const r = run(svcJ, infra);
+          eq(G_M, '基础设施 ' + name + ' 不命中判据 → argv 原样',
+            r.last === null ? '(未透传)' : r.last.argv.join(' '), infra.argv.join(' '));
+        }
+        const scriptSpec = userSpec('ignored', 'M-script', { argv: ['bash', 'C:/tmp/a.sh'] });
+        eq(G_M, 'script_path 模式（argv 无 -c 尾）→ 不改写',
+          run(svcJ, scriptSpec).last.argv.join(' '), 'bash C:/tmp/a.sh');
+        const shell0 = userSpec('git status', 'M-shell0', { env: { DSH_SHELL: '0', DSH_SESSION_ID: 'M-shell0' } });
+        eq(G_M, 'DSH_SHELL 非 1（其余全齐）→ 不改写',
+          run(svcJ, shell0).last.argv.at(-1), 'git status');
+        undoJ();
+
+        // ---- M2 confinement 前置 argv：判据必须看尾部 ----
+        const confineSpec = userSpec('git status', 'M-confine', {
+          argv: ['bwrap', '--ro-bind', '/usr', '--', '/msys/bash.exe', '-c', 'git status'],
+        });
+        const svcConfine = makeService();
+        const undoConfine = SR_FAKE.patchSubprocessSpawn(svcConfine, silent);
+        const confined = run(svcConfine, confineSpec);
+        eq(G_M, 'confinement 前置 argv → 尾部命令仍被改写',
+          confined.last ? confined.last.argv.at(-1) : '(未透传)', 'rtk git status');
+        eq(G_M, 'confinement 前置 argv → runner 头部与 -c 保留',
+          confined.last.argv[0] + '|' + confined.last.argv.at(-2), 'bwrap|-c');
+        undoConfine();
+
+        // ---- M3 原实现的同步 throw 原样透传 ----
+        const svcThrow = { calls: [], spawn() { throw new Error('ENOENT-ish sync failure'); } };
+        const undoThrow = SR_FAKE.patchSubprocessSpawn(svcThrow, silent);
+        const propagated = run(svcThrow, userSpec('npm test', 'M-throw'));
+        eq(G_M, '原实现同步 throw 原样透传（不吞、不改写错误分类）',
+          propagated.thrown ? propagated.thrown.message : '(未抛出)', 'ENOENT-ish sync failure');
+        undoThrow();
+
+        // ---- M4 递归防护：rtk 前缀快路径，且不发起 rtk 调用 ----
+        ledgerM.resetSessionStats();
+        const logLinesBefore = readFileSync(LOG_FILE, 'utf8').split('\n').length;
+        eq(G_M, 'rtk 前缀命令不改写（递归防护）',
+          run(svcJ, userSpec('rtk git status', 'M-rtk')).last.argv.at(-1), 'rtk git status');
+        eq(G_M, '递归防护快路径未发起任何 rtk rewrite 调用',
+          readFileSync(LOG_FILE, 'utf8').split('\n').length, logLinesBefore);
+        eq(G_M, '递归防护不产生记账', snapOfM('M-rtk').commands, 0);
+
+        // ---- M5 改写失败兜底：rtk 缺失与全部异常形态原样 spawn 且不记账 ----
+        const svcMissing = makeService();
+        const undoMissing = SR_MISSING.patchSubprocessSpawn(svcMissing, silent);
+        ledgerM.resetSessionStats();
+        const missing = run(svcMissing, userSpec('git status', 'M-missing'));
+        eq(G_M, 'rtk 不存在（ENOENT）→ 原样 spawn',
+          missing.last ? missing.last.argv.at(-1) : '(未透传)', 'git status');
+        eq(G_M, 'rtk 不存在 → 不产生记账', snapOfM('M-missing').commands, 0);
+        undoMissing();
+        const svcFallback = makeService();
+        const undoFallback = SR_FAKE.patchSubprocessSpawn(svcFallback, silent);
+        const fallbackCases = [
+          ['exit1 无等价', 'exit1'],
+          ['恒等回吐（stdout === 原命令）', 'identity'],
+          ['exit 0 但 stdout 为空', 'exit0empty'],
+          ['异常退出码 70', 'crash70'],
+        ];
+        for (const [name, scenario] of fallbackCases) {
+          ledgerM.resetSessionStats();
+          process.env.FAKE_SCENARIO = scenario;
+          const sid = 'M-fb-' + scenario;
+          const r = run(svcFallback, userSpec('git status', sid));
+          eq(G_M, name + ' → 原样 spawn', r.last ? r.last.argv.at(-1) : '(未透传)', 'git status');
+          eq(G_M, name + ' → 不产生记账', snapOfM(sid).commands, 0);
+        }
+        // 超时分支：fake rtk 挂起 → rewriteSync 5s 超时 → 原样（本组唯一一次真实等待）。
+        ledgerM.resetSessionStats();
+        process.env.FAKE_SCENARIO = 'timeout';
+        const timeoutRun = run(svcFallback, userSpec('git status', 'M-fb-timeout'));
+        eq(G_M, 'rtk 超时 → 原样 spawn', timeoutRun.last.argv.at(-1), 'git status');
+        eq(G_M, 'rtk 超时 → 不产生记账', snapOfM('M-fb-timeout').commands, 0);
+        undoFallback();
+
+        // ---- M6 会话归因：缺失 / 非字符串 → unknown 桶，改写照做 ----
+        ledgerM.resetSessionStats();
+        process.env.FAKE_SCENARIO = 'exit3';
+        const svcSess = makeService();
+        const undoSess = SR_FAKE.patchSubprocessSpawn(svcSess, silent);
+        eq(G_M, 'DSH_SESSION_ID 缺失 → 改写照做',
+          run(svcSess, userSpec('git status')).last.argv.at(-1), 'rtk git status');
+        eq(G_M, '缺失会话键 → unknown 桶 rewritten=1', snapOfM('unknown').rewritten, 1);
+        eq(G_M, '缺失会话键 → 不串进具名会话', snapOfM('M-sessionless').commands, 0);
+        eq(G_M, 'DSH_SESSION_ID 非字符串 → 改写照做',
+          run(svcSess, userSpec('git log', 42)).last.argv.at(-1), 'rtk git log');
+        eq(G_M, '非字符串会话键 → unknown 桶 rewritten=2', snapOfM('unknown').rewritten, 2);
+        undoSess();
+
+        // ---- M7 幂等：重复 patch 只包一层，二次 disposer 是 no-op ----
+        const svcIdem = makeService();
+        ledgerM.resetSessionStats();
+        const undoIdem = SR_FAKE.patchSubprocessSpawn(svcIdem, silent);
+        check(G_M, 'patch 后 SPAWN_PATCHED 标记可读', svcIdem[SR_FAKE.SPAWN_PATCHED] === true);
+        const undoIdem2 = SR_FAKE.patchSubprocessSpawn(svcIdem, silent);
+        check(G_M, '重复 patch 返回的仍是 disposer 形状', typeof undoIdem2 === 'function');
+        undoIdem2();
+        check(G_M, '二次 disposer 调用后包装仍在（no-op，标记未清）',
+          svcIdem[SR_FAKE.SPAWN_PATCHED] === true);
+        eq(G_M, '二次 disposer 调用后命令仍被改写',
+          run(svcIdem, userSpec('git status', 'M-idem')).last.argv.at(-1), 'rtk git status');
+        eq(G_M, '幂等保证只记一次 rewritten', snapOfM('M-idem').rewritten, 1);
+
+        // ---- M8 卸载还原：首个 disposer 后 argv 不再改写，标记清零，可重新 patch ----
+        undoIdem();
+        eq(G_M, '卸载后 argv 不再改写',
+          run(svcIdem, userSpec('git diff', 'M-restore')).last.argv.at(-1), 'git diff');
+        check(G_M, '卸载后 SPAWN_PATCHED 标记清零', svcIdem[SR_FAKE.SPAWN_PATCHED] === false);
+        const undoRe = SR_FAKE.patchSubprocessSpawn(svcIdem, silent);
+        eq(G_M, '还原后可重新 patch 且再次生效',
+          run(svcIdem, userSpec('git log', 'M-repatch')).last.argv.at(-1), 'rtk git log');
+        undoRe();
+
+        // ---- M9 兜底协调：SPAWN_PATCHED 生效时 pre-execute 跳过 bypassed ----
+        const pluginM = await import(pathToFileURL(path.join(ROOT, 'lib', 'stats-plugin.js')).href);
+        const hooksM = [];
+        let patchedService = null;
+        pluginM.apply({
+          effect: (fn) => { fn(); return () => {}; },
+          on: (name, fn) => { hooksM.push({ name, fn }); return () => {}; },
+          get: (name) => (name === 'subprocess' ? patchedService : undefined),
+          inject: () => {},
+        });
+        const fireM = async (exec) => {
+          let nexted = 0;
+          await hooksM[0].fn(exec, () => { nexted += 1; return Promise.resolve({ kind: 'allow' }); });
+          return nexted;
+        };
+        const coordService = makeService();
+        const undoCoord = SR_FAKE.patchSubprocessSpawn(coordService, silent);
+        patchedService = coordService;
+        ledgerM.resetSessionStats();
+        // 全链：包装层改写并记 rewritten；同一条命令的 pre-execute 不再记 bypassed。
+        eq(G_M, '全链：包装层把 ops_bash 命令改写',
+          run(coordService, userSpec('git status', 'M-coord')).last.argv.at(-1), 'rtk git status');
+        eq(G_M, '包装生效时监听仍放行（调用 next）',
+          await fireM({ name: 'ops_bash', arguments: { command: 'git status', workdir: 'D:/x' }, agent: { session: { header: { id: 'M-coord' } } } }), 1);
+        const coordSnap = snapOfM('M-coord');
+        eq(G_M, '同一条命令只计一次：rewritten=1 且 bypassed=0',
+          coordSnap.rewritten + '/' + coordSnap.bypassed, '1/0');
+        // 包装缺席（标记缺位）：兜底接管，记 bypassed。
+        patchedService = makeService();
+        await fireM({ name: 'ops_bash', arguments: { command: 'ls -la' }, agent: { session: { header: { id: 'M-coord' } } } });
+        eq(G_M, '包装缺席时兜底接管：bypassed=1 且 rewritten 仍为 1',
+          snapOfM('M-coord').rewritten + '/' + snapOfM('M-coord').bypassed, '1/1');
+        undoCoord();
+        delete process.env.FAKE_SCENARIO;
       }
     }
   } finally {

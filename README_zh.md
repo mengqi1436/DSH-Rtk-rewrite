@@ -56,7 +56,7 @@ rtk 按生态把过滤器放在 `src/cmds/` 下
 | **ruby** | `bundle install/update`、`rake test`、`rails test`、`rspec`、`rubocop` |
 | **rust** | `cargo build/test/clippy/check/fmt/install` |
 | **scala** | `sbt test/testOnly/testQuick/compile/run/clean/assembly/package` |
-| **system** | `cat`/`head`/`tail`（→ `rtk read`）、`grep`、`rg`、`ast-grep`、`ls`、`find`、`tree`、`wc`、`diff`、`ctest`、`du`、`df`、`ps`、`stat`、`jq`、`just`、`make`、`mix`、`pio run`、`quarto render`、`task`、`turbo`、`trunk build`、`nx`、`yamllint`、`shellcheck`、`markdownlint`、`hadolint`、`gcc`、`ty` |
+| **system** | `cat`/`head`/`tail`（→ `rtk read`）、`grep`、`rg`、`ast-grep`、`ls`、`find`、`tree`、`wc`、`diff`、`ctest`、`du`、`df`、`ps`、`stat`、`jq`、`just`、`make`、`mix`、`pio run`、`quarto render`、`task`、`turbo`、`trunk build`、`nx`、`yamllint`、`shellcheck`、`markdownlint`、`hadolint`、`gcc`、`ty`、`nix search`（只匹配 `nix [flags] search`；`nix build`/`nix eval`/`nix shell` 仍 exit 1 不改写，rtk 1.3.0 新增） |
 
 除 12 个源码族之外，rtk 还有 TOML 声明的过滤器（`src/filters/*.toml`，上游 62 个）。
 它们走同一个 `rtk rewrite` 入口，同样不需要插件做任何改动。
@@ -71,7 +71,7 @@ rtk 按生态把过滤器放在 `src/cmds/` 下
 rtk 会对包装命令**剥掉前缀、改写内部命令，再把前缀装回去**。这是 rtk 侧行为（上游常量
 `ROUTABLE_WRAPPER_PREFIXES`、`SHELL_KEYWORD_PREFIXES`、`PROCESS_WRAPPERS`，剥壳深度上限
 `MAX_PREFIX_DEPTH = 10`）；插件把整条命令交给 `rtk rewrite`，自己不做任何前缀处理。
-rtk 1.2.1 实测：
+rtk 1.2.1 实测，2026-11-30 在 rtk 1.3.0 上逐行复测——下表每一行结果完全相同：
 
 | 输入 | 实测输出 |
 |------|----------|
@@ -183,8 +183,8 @@ peer 范围 `>=0.2.0-rc.1 <0.3.0-0` 覆盖 0.2.2-rc.5。
   （`dsh` CLI，插件机制 `dsh plugin`）
 - **`rtk rewrite` 子命令可用**且在 PATH 上（上游参考 hook 标注 `Requires: rtk >= 0.23.0`；
   可用 `RTK_BIN` 环境变量指定别名或非 PATH 安装）。契约已对照 rtk 0.50.0 实测、
-  2026-10-03 对照 0.51.0 复核、2026-11-08 对照 1.1.0 复核、2026-11-20 对照 1.2.1 复核：
-  退出码语义全程未变。
+  2026-10-03 对照 0.51.0 复核、2026-11-08 对照 1.1.0 复核、2026-11-20 对照 1.2.1 复核、
+  2026-11-30 对照 1.3.0 复核：退出码语义全程未变。
 - Windows + PowerShell **或** Linux/macOS + bash：win32 上插件替换 pwsh 执行器
   （`SandboxPwshExecutor`）；linux/darwin 上替换 bash 执行器（`SandboxBashExecutor`）
   ——与内核 base bundle 注册的两行执行器及其平台互斥 guard 完全对应。其他 shell
@@ -200,14 +200,15 @@ peer 范围 `>=0.2.0-rc.1 <0.3.0-0` 覆盖 0.2.2-rc.5。
 | 0.50.0 | 2026-09-25 | 支持的命令 exit 3 + stdout，其余 exit 1 无输出 |
 | 0.51.0 | 2026-10-03 | 不变 |
 | 1.1.0（本机） | 2026-11-08 | 不变；上文命令族表的全部实测即基于此版本 |
-| 1.2.1（本机，当前） | 2026-11-20 | 不变；exit 3/1 语义、恒等透传、复合与管道改写、`RTK_DISABLED=` 前缀全部复现；v1.2.0→v1.2.1 的改动集中在 cargo 前缀路由、proxy 与 hook 完整性，未触及 `rewrite` 契约 |
+| 1.2.1（本机，当时） | 2026-11-20 | 不变；exit 3/1 语义、恒等透传、复合与管道改写、`RTK_DISABLED=` 前缀全部复现；v1.2.0→v1.2.1 的改动集中在 cargo 前缀路由、proxy 与 hook 完整性，未触及 `rewrite` 契约 |
+| 1.3.0（本机，当前） | 2026-11-30 | 不变。四值退出码语义各自未变（Allow 0 / Deny 2 / Ask 3 / Default 3 / Defer 1）；递归守卫文本与 1.2.1 逐字节相同（`src/discover/registry.rs:1050` 与 `:2224`）；`rtk gain -f json` 的 `summary` 仍是同一组 8 字段。唯一新增路由是 `rtk nix`（只匹配 `nix [flags] search`）。上面前缀表与恒等守卫表逐行复测结果完全相同 |
 
 **恒等守卫是字面量且大小写敏感的——这是 rtk 侧的一条硬上限。** rtk 只在首词字面等于
 `rtk ` 时才认为「已是 rtk 调用」（大小写敏感、不认路径、不认 `.exe`）。所以下面这些形态
 rtk 都当作**普通命令**处理，实测全部 **exit 1**（不改写）：
 
-| 输入 | rtk 1.2.1 实测 |
-|------|----------------|
+| 输入 | rtk 1.2.1 实测，1.3.0 完全相同 |
+|------|-------------------------------|
 | `RTK git status` | exit 1 |
 | `./rtk git status` | exit 1 |
 | `rtk.exe git status` | exit 1 |
@@ -406,6 +407,38 @@ shell、可能不加载 `~/.profile`，此时在 harness 启动环境里显式�
 **生效**：桌面端同样是 Windows + pwsh 环境，插件照常生效；安装完成后**重启桌面端**
 生效。
 
+## 统计读数（对话框下方）
+
+插件在输入框卡片正下方显示一行 rtk 节省读数，例如：
+
+```
+rtk  18 次命令 · 省下 2.1K tokens (23.8%)
+```
+
+**它读的不是 `rtk gain` 的文本**，而是 rtk 自己的历史库 `<rtk data dir>/history.db`
+（Windows `%LOCALAPPDATA%\rtk\history.db`，其他平台 `$XDG_DATA_HOME/rtk/history.db`
+或 `~/.local/share/rtk/history.db`）。`rtk gain` 只是这张表的只读投影：一次只给汇总、
+不按项目切分，裸 `-f json` 也只有 `summary` 一块（8 个字段，rtk 1.3.0 未变；
+`-f json --history` 会额外输出 `output_accounting`、`commands[]` 与 `recall_events[]`，
+后两者各限 100 行——插件刻意直读表，不受这个截断影响）；表本身带 `project_path` 与逐条
+`saved_tokens`，所以「本项目/本会话省了多少、跑了多少次命令」一条 SQL 就能算出来。
+
+- **数字口径**：`saved` 是 rtk 记录的节省量；百分比的分母是「原本会进上下文的量」
+  = 实际输出 + 节省量。有本项目记录时显示本项目，否则回退到全局。
+- **插入点**：官方 `conversation.composer.dock` 席位
+  （`@deepseek-ai/dsh-client-ui-conversation` 的 `slots.ts` 声明 `kind: 'list'`、
+  `scope: 'session'`，渲染点在 `InputBar.tsx` 里宿主自己渲染上下文占用环的那一格）。
+  `order: 5` 让它排在宿主自带统计（`order: 0`）之后。
+- **数据通道**：同源路由 `/rtk-stats/api/summary?sessionId=…`，读 `history.db` 用只读
+  连接，并且必须先过宿主的 `ctx.connection.requestRejection(req)`——0.2.0-rc.1 起插件
+  前缀路由不经宿主鉴权，不过栅栏就是一条裸路由。
+- **失败都是软失败**：库不存在、`node:sqlite` 缺失（Node < 22.5）、宿主没有该席位、
+  路由没挂上——读数直接不渲染，命令改写与执行完全不受影响。
+- **不显示的情况**：本项目与全局都还没有记录时整行不渲染，避免一条空行把宿主的会话
+  统计往下顶。
+- **停掉读数**：profile patch 中 override `rtk-stats` 行 `disabled: true` 即可，
+  只影响读数，不影响命令改写。
+
 ## 禁用
 
 - **单命令**：环境变量 `RTK_DISABLED=1`——这是插件自己的 JS 层开关，改写前判定。
@@ -427,14 +460,14 @@ shell、可能不加载 `~/.profile`，此时在 harness 启动环境里显式�
 - **`sudo …` 不改写**——rtk 刻意透传 sudo 命令。
 - **带文件重定向的命令不改写**（`git status > out.txt`），**命令替换也不改写**
   （`echo $(git status)`）；rtk 拒绝它无法确认的构造。
-- **部分子调用的覆盖比工具本身的能力窄。** rtk 1.2.1 实测例子（与 1.1.0 完全一致）：`npm test` 与
+- **部分子调用的覆盖比工具本身的能力窄。** rtk 1.2.1 实测例子（与 1.1.0 完全一致，1.3.0 下仍完全一致）：`npm test` 与
   `pnpm test` 不改写（规则覆盖的是 `npm run/exec/x` 与
   `pnpm run/exec/i/install/list/ls/outdated`，不含裸 `test` 脚本别名）；
   `dotnet build` 会改但 `dotnet test` 不会；`vitest run` 返回 `rtk vitest`
   （`run` 被 rtk 吞掉）。这些都是 rtk 侧行为，结果都只是「执行原命令」。
 - **`rtk rewrite` 不做恒等抑制。** 已是 rtk 形态的命令在 exit 0/3 下原样返回，抑制是
   调用方的责任——所以插件要把结果与输入比较。
-- **管道、分组与部分旗标按 rtk 自己的口径取舍。** rtk 1.2.1 逐条实测：
+- **管道、分组与部分旗标按 rtk 自己的口径取舍。** rtk 1.2.1 逐条实测，1.3.0 复测结果逐条相同：
   `ls | wc -l` 与 `git log | wc -l` 都 **exit 1**（上游 `hooks/README.md` 把 `wc` 列为
   pipeline-safe，与实测不一致）；`git status |& git log` **exit 1**（不支持 `|&`）；
   `{ git status; }` 与 `( git status )` **exit 1**（分组不改写）；`cat -v f.txt` **exit 1**
@@ -446,7 +479,7 @@ shell、可能不加载 `~/.profile`，此时在 harness 启动环境里显式�
 ## 验证
 
 ```powershell
-node test.js               # 零依赖套件，14 组（项数随覆盖增加，以末尾统计行为准）
+node test.js               # 零依赖套件，16 组（项数随覆盖增加，以末尾统计行为准）
                            #   A  rewrite 退出码契约（注入假 rtk，含 exit 2 带消息）
                            #   B  rtk 缺失 / 只告警一次
                            #   C  递归防护（显式期望表：命令 / 契约产物 / spawn 次数）
@@ -454,7 +487,7 @@ node test.js               # 零依赖套件，14 组（项数随覆盖增加，
                            #   D  失败安全
                            #   D2 失败安全补充
                            #   E0 导出面与模块边界
-                           #   E1a isRtkInvocation 纯函数单测
+                           #   E1a 以 - 开头的命令（假 rtk，含「每次调用都带 --」全量守护）
                            #   E1b 以 - 开头的命令（真 rtk）
                            #   E  isRtkInvocation 纯函数单测（补充集）
                            #   F  复合命令与管道（真 rtk）
@@ -462,6 +495,8 @@ node test.js               # 零依赖套件，14 组（项数随覆盖增加，
                            #   H  模块契约（导出、package.json、patch 文件）
                            #   I  多端 bash 执行器（经 RTK_TEST_PLATFORM 跑 linux/darwin
                            #      分支，走真实模块加载路径）
+                           #   J  统计模块（history.db 读取、路由契约、package.json/patch 声明）
+                           #   K  客户端读数模块（composer dock 席位注册与软失败）
 ```
 
 套件通过 `RTK_BIN` 注入一个**假 rtk**——一个 `rewrite` 脚本，退出码、stdout 与时序由
@@ -501,7 +536,8 @@ rtk rewrite "Get-ChildItem"       # exit 1，无输出
 **三路取证**（rtk 把规则表整张编译进二进制，没有资源段或配置文件可改，所以三路必须互相
 印证）：
 
-1. **静态 PE 取证**（REA）：目标 `rtk.exe`，rtk 1.2.1，PE32+ amd64，
+1. **静态 PE 取证**（REA）：目标 `rtk.exe`，rtk 1.2.1（这一路**未**对 1.3.0 的二进制
+   重跑，下面的摘要仍是 1.2.1 的产物），PE32+ amd64，
    `sha256=54a980783fc18816b51f2100d714fbe1c7ce1c3f9d88d65f38dd17ac849a0c25`，
    18,560,000 字节；无 delay-import、无 PE 资源目录（`directories: []`、`resources: []`）
    ——规则表、过滤器、权限规则全部编译进 `.rdata`。
@@ -526,7 +562,8 @@ node .planning/2026-11-20-rtk-parity/probe-parity.mjs
 `rtk rewrite "<cmd>"`；分歧判据是「插件跳过（不 spawn）但 rtk 其实会改写」。反向的
 「插件不跳过但 rtk 无改写」只多一次 spawn、无害，不计为分歧。
 
-**当前实测输出**（rtk 1.2.1，本机，v1.1.14 修复后）：
+**当前实测输出**（2026-11-30 在 rtk 1.3.0 上复跑；最初于 rtk 1.2.1 的 v1.1.14 修复后测得，
+数字未变）：
 
 ```
 总用例: 47 | 分歧(漏改写): 0
@@ -546,16 +583,22 @@ rtk 调用而不 spawn，而 rtk 会 trim 后回吐一份去掉空白前缀的 `
 
 另有 `lead-verify.mjs` 一份 113 条用例的加宽对拍（覆盖复合/管道/后台/多行/空白 4 类/
 纯 rtk 的 8 种写法/透明前缀 9 种/拒绝改写 20 类），不变式违规同样为 **0**，
-「多一次 spawn」43 条（无害，不计为分歧）。
+「多一次 spawn」41 条（无害，不计为分歧）。
 
 ## 文件结构
 
 ```
 ├── index.js          # RtkShellExecutor（按平台映射：
 │                     # isRtkInvocation + rtkRewrite + execute；win32 → pwsh 基类，其余 → bash 基类）
-├── cordis.patch.yml  # bundle patch：禁用 pwsh/bash-sandbox + 插入 rtk-pwsh-shell / rtk-bash-shell
-├── package.json      # dsh.bundle.patch 指向 patch 文件；无运行时 npm 依赖
-├── test.js           # 零依赖验证套件（14 组）
+├── lib/
+│   ├── stats.js      # 读 rtk history.db（node:sqlite，只读，fail-open）
+│   ├── http.js       # /rtk-stats/api 路由处理（过宿主连接栅栏）
+│   └── stats-plugin.js # 统计路由的 cordis 插件（{inject, apply} 形态）
+├── client/
+│   └── client.js     # 对话框下方读数（__ModuleLoader__ 单文件模块，挂 composer dock 席位）
+├── cordis.patch.yml  # bundle patch：禁用 pwsh/bash-sandbox + 插入 rtk-pwsh-shell / rtk-bash-shell / rtk-stats
+├── package.json      # dsh.bundle.patch + dsh.client；无运行时 npm 依赖
+├── test.js           # 零依赖验证套件（16 组）
 ├── README.md         # English
 └── README_zh.md      # 中文（本文件）
 ```
