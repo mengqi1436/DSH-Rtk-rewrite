@@ -1,13 +1,12 @@
 {
   "name": "dsh-pwsh-rtk-rewrite",
-  "version": "1.1.14",
+  "version": "1.2.0",
   "description": "DSH shell executor that transparently rewrites commands through `rtk rewrite` before execution on every platform (pwsh on Windows, bash on Linux/macOS; sandbox semantics preserved).",
   "type": "module",
   "exports": {
     ".": "./index.js",
     "./client": "./client/client.js",
     "./lib/stats-plugin.js": "./lib/stats-plugin.js",
-    "./lib/spawn-rewrite.js": "./lib/spawn-rewrite.js",
     "./lib/spawn-rewrite.js": "./lib/spawn-rewrite.js",
     "./package.json": "./package.json"
   },
