@@ -1,6 +1,6 @@
 {
   "name": "dsh-pwsh-rtk-rewrite",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "DSH shell executor that transparently rewrites commands through `rtk rewrite` before execution on every platform (pwsh on Windows, bash on Linux/macOS; sandbox semantics preserved).",
   "deprecated": "This package is no longer maintained and will not receive further updates or compatibility fixes. 本包已停止维护，不再更新，也不保证兼容后续 DSH / rtk 版本。",
   "type": "module",
