@@ -2,6 +2,11 @@
 
 [English](./README.md) | **中文**
 
+> **⚠️ 停止维护声明**
+>
+> 本仓库（`dsh-pwsh-rtk-rewrite`）已停止维护，不再接收功能更新、缺陷修复或上游兼容性适配。
+> 已发布的 npm 版本仍可安装，但不再保证与后续 DeepSeek Harness（DSH）或 rtk 版本兼容。
+
 DeepSeek Harness（DSH）原生 [rtk](https://github.com/rtk-ai/rtk) 桥接插件：把当前平台的
 默认 shell 执行器替换为 rtk 改写子类，**所有 shell 命令在执行前经
 `rtk rewrite "<cmd>"` 透明改写**——Windows 上是 pwsh，Linux/macOS 上是 bash——
@@ -47,7 +52,7 @@ rtk 按生态把过滤器放在 `src/cmds/` 下
 |----|----------------------|
 | **cloud** | `aws …`、`docker ps`、`kubectl get`、`oc get`、`curl`、`wget`、`psql`、`gcloud`、`helm`、`terraform plan`、`tofu plan`、`pulumi preview`、`ansible-playbook`、`rsync`、`sops`、`iptables`、`systemctl status`、`ping`、`skopeo`、`ssh`、`brew install`、`composer install`、`liquibase` |
 | **dotnet** | `dotnet build`、`dotnet restore` |
-| **git** | `git status/log/diff/show/add/commit/checkout/push/pull/branch/fetch/stash/worktree/ls-tree`、`gh pr/issue/run/repo/api/release`、`glab mr/issue/ci/pipeline/api/release`、`gt …`、`jj …`、独立 `diff` |
+| **git** | `git status/log/diff/show/add/commit/checkout/push/pull/branch/fetch/stash/worktree/ls-tree`、`gh pr/issue/run/repo/api/release`、`glab mr/issue/ci/pipeline/api/release`、`gt …`、`jj …`（rtk 1.4.0 起 `jj log` 带 `-p`/`-s`/`--stat`/`--summary`/`--git`/`--patch` 时透传不改写）、独立 `diff` |
 | **go** | `go test/build/vet`、`golangci-lint run` |
 | **js** | `npm`/`pnpm`/`npx`/`bun`/`bunx`/`deno` 各类调用、`tsc`、`eslint`/`biome`/`lint`、`prettier`、`next build`、`ng build`、`jest`、`vitest`、`playwright`、`prisma` |
 | **jvm** | `mvn`/`./mvnw`/`mvnd`、`./gradlew`/`gradle` |
@@ -167,6 +172,28 @@ peer 范围 `>=0.2.0-rc.1 <0.3.0-0` 覆盖 0.2.2-rc.5。
 该项仍只服务本地类型/调试参照，不参与发布包运行时解析（套件用
 `DSH_INSTALL_PACKAGE_JSON` 注入假宿主包，故 CI 无 `node_modules` 也能跑）。
 
+**0.3.0-rc.3 兼容性**（2026-12-17 验证，npm 包逐字节/源码比对）：
+`@deepseek-ai/dsh-pwsh-sandbox@0.3.0-rc.3` 与 `@deepseek-ai/dsh-bash-sandbox@0.3.0-rc.3`
+的 `lib/index.js` 与 `0.2.2-rc.5` **逐字节相同**，包内差异只有 `package.json` 的版本号与
+peer 依赖（cordis `~4.2.1`、内部包 `0.3.0-rc.3`）。被继承的 `dsh-pwsh-local` 仅新增
+`program` getter 与注释调整，`execute`/`argv`/`resolve` 不变；`dsh-shell` 新增可选的
+`program` getter（默认 `undefined`），`ShellExecSpec`/`ShellExecution` 字段不变。
+`dsh-subprocess` 源码无差异；`dsh-subprocess-local` 仅改 PATH 可执行判定，`spawn`
+签名与行为不变。`dsh-base/cordis.patch.yml` 仍保留 `pwsh-sandbox` / `bash-sandbox` 两行
+与相同平台 guard，id-target 照旧命中。`dsh-tools` 的 `tools/pre-execute` 签名
+`(exec, next)` 与 `ToolExecution.name/arguments/agent` 不变；`dsh-session-store` 仍以
+`sessions` 服务提供 `get(id)`，`header.cwd/parentSession/origin/delegationDepth` 保留。
+客户端 `conversation.composer.dock` 插槽、`ctx.slots.inject/register` 与
+`ctx.locale.register(ns, locale, dict)` 签名不变。
+
+宿主连接栅栏有一处迁移：0.3.0 的 `connection` 服务移除了 `requestRejection(req)`，
+但 `webServer` 路由新增内建 `auth`（缺省 `required`，经 `webserver/authorize` 由连接
+插件裁决，未认证时返回 401/403/503）。插件注册路由时未传 `auth`，因此在 0.3.0 下由
+宿主默认拦截未认证请求；0.2.x 仍走插件内 `requestRejection` 分支。两条路径并存，
+插件**无需代码改动**。peerDependencies 扩展为 `>=0.2.0-rc.1 <0.4.0-0`（pwsh 与 bash
+相同），在 DSH 的 `satisfies(..., { includePrerelease: true })` 语义下覆盖 0.3.0-rc.3；
+`devDependencies` 对齐 `0.3.0-rc.3` 与 `@deepseek-ai/cordis@4.2.1`。
+
 **桌面端适配**（2026-09-30 实机验证并修复，v1.1.3）：桌面端 0.2.0-rc.2 的 dsh 内核
 打包在 `resources\app.asar` 内，桌面 profile 依赖链与 node 目录布局均解析不到内核包，
 插件原四条探测链全部落空 → `rtk-pwsh-shell` 服务加载失败、patch 静默回退原生 shell
@@ -179,12 +206,12 @@ peer 范围 `>=0.2.0-rc.1 <0.3.0-0` 覆盖 0.2.2-rc.5。
 ## 环境要求
 
 - **DeepSeek Harness ≥ 0.1.7（含 0.2.0-rc.1 / 0.2.0-rc.2 / 0.2.1-rc.1 /
-  0.2.1-rc.2 / 0.2.1-rc.3 / 0.2.2-rc.1 / 0.2.2-rc.5）桌面端**
+  0.2.1-rc.2 / 0.2.1-rc.3 / 0.2.2-rc.1 / 0.2.2-rc.5 / 0.3.0-rc.3）桌面端**
   （`dsh` CLI，插件机制 `dsh plugin`）
 - **`rtk rewrite` 子命令可用**且在 PATH 上（上游参考 hook 标注 `Requires: rtk >= 0.23.0`；
   可用 `RTK_BIN` 环境变量指定别名或非 PATH 安装）。契约已对照 rtk 0.50.0 实测、
   2026-10-03 对照 0.51.0 复核、2026-11-08 对照 1.1.0 复核、2026-11-20 对照 1.2.1 复核、
-  2026-11-30 对照 1.3.0 复核：退出码语义全程未变。
+  2026-11-30 对照 1.3.0 复核、2026-12-17 对照 1.4.0 复核：退出码语义全程未变。
 - Windows + PowerShell **或** Linux/macOS + bash：win32 上插件替换 pwsh 执行器
   （`SandboxPwshExecutor`）；linux/darwin 上替换 bash 执行器（`SandboxBashExecutor`）
   ——与内核 base bundle 注册的两行执行器及其平台互斥 guard 完全对应。其他 shell
@@ -201,13 +228,14 @@ peer 范围 `>=0.2.0-rc.1 <0.3.0-0` 覆盖 0.2.2-rc.5。
 | 0.51.0 | 2026-10-03 | 不变 |
 | 1.1.0（本机） | 2026-11-08 | 不变；上文命令族表的全部实测即基于此版本 |
 | 1.2.1（本机，当时） | 2026-11-20 | 不变；exit 3/1 语义、恒等透传、复合与管道改写、`RTK_DISABLED=` 前缀全部复现；v1.2.0→v1.2.1 的改动集中在 cargo 前缀路由、proxy 与 hook 完整性，未触及 `rewrite` 契约 |
-| 1.3.0（本机，当前） | 2026-11-30 | 不变。四值退出码语义各自未变（Allow 0 / Deny 2 / Ask 3 / Default 3 / Defer 1）；递归守卫文本与 1.2.1 逐字节相同（`src/discover/registry.rs:1050` 与 `:2224`）；`rtk gain -f json` 的 `summary` 仍是同一组 8 字段。唯一新增路由是 `rtk nix`（只匹配 `nix [flags] search`）。上面前缀表与恒等守卫表逐行复测结果完全相同 |
+| 1.3.0（本机，当时） | 2026-11-30 | 不变。四值退出码语义各自未变（Allow 0 / Deny 2 / Ask 3 / Default 3 / Defer 1）；递归守卫文本与 1.2.1 逐字节相同（`src/discover/registry.rs:1050` 与 `:2224`）；`rtk gain -f json` 的 `summary` 仍是同一组 8 字段。唯一新增路由是 `rtk nix`（只匹配 `nix [flags] search`）。上面前缀表与恒等守卫表逐行复测结果完全相同 |
+| 1.4.0（本机，当前） | 2026-12-17 | 不变。四值退出码语义、恒等透传、复合与管道改写、`RTK_REWRITE_HOST=openclaw` 行为均与 1.3.0 相同；`rtk gain -f json` 的 `summary` 仍是同一组 8 字段；`jj log -r 'all()'` 与 `nix search` 照旧改写。行为变化只在过滤侧：`jj log` 带 `-p`/`-s`/`--stat`/`--summary`/`--git`/`--patch` 时改由 `exclude_command` 透传（exit 1，不改写；1.3.0 下会改写），log 无 severity 行的计数、grep 旗标回退与 vitest 5 报告解析属 rtk 输出内容，不影响 `rewrite` 进程契约 |
 
 **恒等守卫是字面量且大小写敏感的——这是 rtk 侧的一条硬上限。** rtk 只在首词字面等于
 `rtk ` 时才认为「已是 rtk 调用」（大小写敏感、不认路径、不认 `.exe`）。所以下面这些形态
 rtk 都当作**普通命令**处理，实测全部 **exit 1**（不改写）：
 
-| 输入 | rtk 1.2.1 实测，1.3.0 完全相同 |
+| 输入 | rtk 1.2.1 实测，1.3.0 与 1.4.0 完全相同 |
 |------|-------------------------------|
 | `RTK git status` | exit 1 |
 | `./rtk git status` | exit 1 |
@@ -430,8 +458,11 @@ rtk  18 次命令 · 省下 2.1K tokens (23.8%)
   `scope: 'session'`，渲染点在 `InputBar.tsx` 里宿主自己渲染上下文占用环的那一格）。
   `order: 5` 让它排在宿主自带统计（`order: 0`）之后。
 - **数据通道**：同源路由 `/rtk-stats/api/summary?sessionId=…`，读 `history.db` 用只读
-  连接，并且必须先过宿主的 `ctx.connection.requestRejection(req)`——0.2.0-rc.1 起插件
-  前缀路由不经宿主鉴权，不过栅栏就是一条裸路由。
+  连接，并且必须先过宿主的连接栅栏：0.2.x 上插件显式调用
+  `ctx.connection.requestRejection(req)`（0.2.0-rc.1 起插件前缀路由不经宿主鉴权）；
+  0.3.0 移除了 `requestRejection`，改由 `webServer` 路由内建 `auth`（缺省 `required`，
+  经 `webserver/authorize` 由连接插件裁决）在宿主侧默认拦截未认证请求，插件注册时
+  未传 `auth`，因此两代宿主都受栅栏保护。
 - **失败都是软失败**：库不存在、`node:sqlite` 缺失（Node < 22.5）、宿主没有该席位、
   路由没挂上——读数直接不渲染，命令改写与执行完全不受影响。
 - **不显示的情况**：本项目与全局都还没有记录时整行不渲染，避免一条空行把宿主的会话

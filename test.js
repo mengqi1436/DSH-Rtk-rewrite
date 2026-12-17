@@ -141,7 +141,7 @@ else { process.exit(0); }
   writeFileSync(path.join(FAKE_DSH, 'package.json'), JSON.stringify({ name: 'fake-dsh-install', version: '0.0.0' }));
   const pkgDir = path.join(FAKE_DSH, 'node_modules', '@deepseek-ai', 'dsh-pwsh-sandbox');
   writeFileSync(path.join(pkgDir, 'package.json'), JSON.stringify({
-    name: '@deepseek-ai/dsh-pwsh-sandbox', version: '0.2.2-rc.5', main: 'index.cjs',
+    name: '@deepseek-ai/dsh-pwsh-sandbox', version: '0.3.0-rc.3', main: 'index.cjs',
   }));
   writeFileSync(path.join(pkgDir, 'index.cjs'), `'use strict';
 class SandboxUnavailableError extends Error {
@@ -183,7 +183,7 @@ module.exports = { SandboxPwshExecutor, SandboxUnavailableError };
   const bashPkgDir = path.join(FAKE_DSH, 'node_modules', '@deepseek-ai', 'dsh-bash-sandbox');
   mkdirSync(bashPkgDir, { recursive: true });
   writeFileSync(path.join(bashPkgDir, 'package.json'), JSON.stringify({
-    name: '@deepseek-ai/dsh-bash-sandbox', version: '0.2.2-rc.5', main: 'index.cjs',
+    name: '@deepseek-ai/dsh-bash-sandbox', version: '0.3.0-rc.3', main: 'index.cjs',
   }));
   writeFileSync(path.join(bashPkgDir, 'index.cjs'), `'use strict';
 class SandboxUnavailableError extends Error {
@@ -1202,7 +1202,7 @@ async function main() {
     const FAMILIES = [
       ['cloud', ['aws s3 ls', 'docker ps', 'kubectl get pods', 'curl -I https://example.com']],
       ['dotnet', ['dotnet build', 'dotnet restore']],
-      ['git', ['git status', 'git log --oneline', 'gh pr list', 'glab mr list']],
+      ['git', ['git status', 'git log --oneline', 'gh pr list', 'glab mr list', "jj log -r 'all()'", "jj log -p -r 'all()'", 'jj log --git']],
       ['go', ['go test ./...', 'go build', 'golangci-lint run']],
       ['js', ['npm run build', 'vitest run', 'tsc --noEmit', 'eslint .', 'prettier --check .', 'next build', 'npx jest']],
       ['jvm', ['mvn test', 'gradlew build']],
@@ -1269,18 +1269,21 @@ async function main() {
         check(G_H, 'peer 范围覆盖 0.2.1-rc.3（includePrerelease）', satisfies(peerRange, '0.2.1-rc.3', { includePrerelease: true }), peerRange);
         check(G_H, 'peer 范围覆盖 0.2.2-rc.1（includePrerelease）', satisfies(peerRange, '0.2.2-rc.1', { includePrerelease: true }), peerRange);
         check(G_H, 'peer 范围覆盖 0.2.2-rc.5（includePrerelease）', satisfies(peerRange, '0.2.2-rc.5', { includePrerelease: true }), peerRange);
+        check(G_H, 'peer 范围覆盖 0.3.0-rc.3（includePrerelease）', satisfies(peerRange, '0.3.0-rc.3', { includePrerelease: true }), peerRange);
         check(G_H, 'peer 范围默认语义会漏判预发布（说明 includePrerelease 必需）',
           !satisfies(peerRange, '0.2.1-rc.3'), peerRange);
       }
-      // devDependencies 必须与桌面内核 0.2.2-rc.5 同版：sandbox 包自身不成立时
-      // （rc.5 把 peer 收紧到 @deepseek-ai/cordis ~4.1.0）本地 npm install 会 ERESOLVE，
+      // devDependencies 必须与 0.3.0-rc.3 同版：sandbox 包自身不成立时
+      // （0.3.0-rc.3 把 peer 收紧到 @deepseek-ai/cordis ~4.2.1）本地 npm install 会 ERESOLVE，
       // 所以 cordis 也要显式声明。这两条锁住「本地参照与运行时内核同版线」。
       const devSandbox = pkg.devDependencies?.['@deepseek-ai/dsh-pwsh-sandbox'];
-      check(G_H, 'devDependencies 的 pwsh-sandbox 对齐 0.2.2-rc.5',
-        devSandbox === '0.2.2-rc.5', String(devSandbox));
+      check(G_H, 'devDependencies 的 pwsh-sandbox 对齐 0.3.0-rc.3',
+        devSandbox === '0.3.0-rc.3', String(devSandbox));
       const devCordis = pkg.devDependencies?.['@deepseek-ai/cordis'];
-      check(G_H, 'devDependencies 显式声明 cordis 4.1.0（rc.5 的 peer 要求）',
-        devCordis === '4.1.0', String(devCordis));
+      check(G_H, 'devDependencies 显式声明 cordis 4.2.1（0.3.0-rc.3 的 peer 要求）',
+        devCordis === '4.2.1', String(devCordis));
+      check(G_H, 'package.json 声明不再维护（deprecated 字段非空）',
+        typeof pkg.deprecated === 'string' && pkg.deprecated.length > 0, String(pkg.deprecated));
 
       const patchText = readFileSync(path.join(ROOT, 'cordis.patch.yml'), 'utf8');
       check(G_H, 'cordis.patch.yml 禁用原 pwsh-sandbox 行',
@@ -1301,6 +1304,8 @@ async function main() {
           satisfies(bashPeer, '0.2.2-rc.3', { includePrerelease: true }), bashPeer);
         check(G_H, 'bash peer 覆盖 0.2.2-rc.5（includePrerelease）',
           satisfies(bashPeer, '0.2.2-rc.5', { includePrerelease: true }), bashPeer);
+        check(G_H, 'bash peer 覆盖 0.3.0-rc.3（includePrerelease）',
+          satisfies(bashPeer, '0.3.0-rc.3', { includePrerelease: true }), bashPeer);
         check(G_H, 'bash peer 默认语义会漏判预发布（includePrerelease 必需）',
           !satisfies(bashPeer, '0.2.2-rc.3'), bashPeer);
       }

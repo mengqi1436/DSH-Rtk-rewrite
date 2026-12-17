@@ -2,6 +2,13 @@
 
 **English** | [中文](./README_zh.md)
 
+> **⚠️ Unmaintained / Deprecated**
+>
+> This repository (`dsh-pwsh-rtk-rewrite`) is no longer maintained. It receives no new
+> features, bug fixes, or upstream compatibility updates. Existing npm releases remain
+> installable, but compatibility with future DeepSeek Harness (DSH) or rtk releases is
+> not guaranteed.
+
 A native [rtk](https://github.com/rtk-ai/rtk) bridge plugin for DeepSeek Harness (DSH):
 it replaces the platform's default shell executor with an rtk-rewriting subclass, so
 **every shell command is transparently rewritten through `rtk rewrite "<cmd>"`
@@ -52,7 +59,7 @@ rewrite.
 |--------|--------------------------------------------|
 | **cloud** | `aws …`, `docker ps`, `kubectl get`, `oc get`, `curl`, `wget`, `psql`, `gcloud`, `helm`, `terraform plan`, `tofu plan`, `pulumi preview`, `ansible-playbook`, `rsync`, `sops`, `iptables`, `systemctl status`, `ping`, `skopeo`, `ssh`, `brew install`, `composer install`, `liquibase` |
 | **dotnet** | `dotnet build`, `dotnet restore` |
-| **git** | `git status/log/diff/show/add/commit/checkout/push/pull/branch/fetch/stash/worktree/ls-tree`, `gh pr/issue/run/repo/api/release`, `glab mr/issue/ci/pipeline/api/release`, `gt …`, `jj …`, standalone `diff` |
+| **git** | `git status/log/diff/show/add/commit/checkout/push/pull/branch/fetch/stash/worktree/ls-tree`, `gh pr/issue/run/repo/api/release`, `glab mr/issue/ci/pipeline/api/release`, `gt …`, `jj …` (since rtk 1.4.0, `jj log` with `-p`/`-s`/`--stat`/`--summary`/`--git`/`--patch` passes through unrewritten), standalone `diff` |
 | **go** | `go test/build/vet`, `golangci-lint run` |
 | **js** | `npm`/`pnpm`/`npx`/`bun`/`bunx`/`deno` invocations, `tsc`, `eslint`/`biome`/`lint`, `prettier`, `next build`, `ng build`, `jest`, `vitest`, `playwright`, `prisma` |
 | **jvm** | `mvn`/`./mvnw`/`mvnd`, `./gradlew`/`gradle` |
@@ -197,6 +204,33 @@ local type/debug reference only and never runtime resolution of the published pa
 (the suite injects a stub host package via `DSH_INSTALL_PACKAGE_JSON`, so CI runs with
 no `node_modules`).
 
+**0.3.0-rc.3** (verified 2026-12-17, byte-level/source npm package comparison):
+`@deepseek-ai/dsh-pwsh-sandbox@0.3.0-rc.3` and `@deepseek-ai/dsh-bash-sandbox@0.3.0-rc.3`
+ship a `lib/index.js` **byte-identical** to `0.2.2-rc.5`; the only in-package changes are
+`package.json` version pins (cordis `~4.2.1`, internal packages `0.3.0-rc.3`). The
+inherited `dsh-pwsh-local` only adds a `program` getter and comment edits — `execute` /
+`argv` / `resolve` are unchanged; `dsh-shell` adds an optional `program` getter
+(`undefined` by default) with `ShellExecSpec` / `ShellExecution` fields unchanged.
+`dsh-subprocess` source is unchanged; `dsh-subprocess-local` only reworks PATH
+executable probing, keeping the `spawn` signature and behavior.
+`dsh-base/cordis.patch.yml` still carries the `pwsh-sandbox` / `bash-sandbox` lines with
+the same platform guards, so the id-target still lands. `dsh-tools` keeps the
+`tools/pre-execute` signature `(exec, next)` and `ToolExecution.name/arguments/agent`;
+`dsh-session-store` still provides the `sessions` service with `get(id)` and keeps
+`header.cwd/parentSession/origin/delegationDepth`. On the client,
+`conversation.composer.dock`, `ctx.slots.inject/register` and
+`ctx.locale.register(ns, locale, dict)` keep their signatures.
+
+One host fence migrated: 0.3.0's `connection` service drops `requestRejection(req)`, but
+`webServer` routes gain a built-in `auth` policy (default `required`, decided by the
+connection plugin through `webserver/authorize`; unauthenticated requests get
+401/403/503). The plugin registers its route without `auth`, so on 0.3.0 the host
+rejects unauthenticated requests by default, while 0.2.x still takes the plugin's
+`requestRejection` branch. Both paths coexist and the plugin needs **no code change**.
+peerDependencies widens to `>=0.2.0-rc.1 <0.4.0-0` (pwsh and bash alike), which covers
+0.3.0-rc.3 under DSH's `satisfies(..., { includePrerelease: true })` semantics;
+`devDependencies` aligns to `0.3.0-rc.3` with `@deepseek-ai/cordis@4.2.1`.
+
 **Desktop adaptation** (verified and fixed on a real machine 2026-09-30, v1.1.3):
 the desktop 0.2.0-rc.2 dsh kernel is packaged inside `resources\app.asar`; neither
 the desktop profile's dependency chain nor the node-directory layouts can resolve the
@@ -215,14 +249,15 @@ in group H). After installing v1.1.3,
 ## Requirements
 
 - **DeepSeek Harness ≥ 0.1.7 (including 0.2.0-rc.1 / 0.2.0-rc.2 / 0.2.1-rc.1 /
-  0.2.1-rc.2 / 0.2.1-rc.3 / 0.2.2-rc.1 / 0.2.2-rc.5)** desktop app
+  0.2.1-rc.2 / 0.2.1-rc.3 / 0.2.2-rc.1 / 0.2.2-rc.5 / 0.3.0-rc.3)** desktop app
   (`dsh` CLI with the `dsh plugin` mechanism)
 - **rtk with the `rtk rewrite` subcommand** on PATH (upstream reference hook states
   `Requires: rtk >= 0.23.0`; use the `RTK_BIN` environment variable to point at an
   alias or a non-PATH install). Contract verified against rtk 0.50.0, re-verified
   against 0.51.0 on 2026-10-03, re-verified against 1.1.0 on 2026-11-08,
   re-verified against 1.2.1 on 2026-11-20, and re-verified against 1.3.0 on
-  2026-11-30: exit-code semantics unchanged throughout.
+  2026-11-30, and re-verified against 1.4.0 on 2026-12-17: exit-code semantics
+  unchanged throughout.
 - Windows + PowerShell **or** Linux/macOS + bash: on win32 the plugin replaces the
   pwsh executor (`SandboxPwshExecutor`); on linux/darwin it replaces the bash
   executor (`SandboxBashExecutor`) — the same two base-bundle lines the kernel
@@ -240,14 +275,15 @@ internals. That contract has been stable across every version probed:
 | 0.51.0 | 2026-10-03 | unchanged |
 | 1.1.0 (this machine) | 2026-11-08 | unchanged; also the version the full command-family table above was measured on |
 | 1.2.1 (this machine, then) | 2026-11-20 | unchanged; exit 3/1 semantics, identity pass-through, compound/pipeline rewriting and the `RTK_DISABLED=` prefix all reproduce. The v1.2.0→v1.2.1 changes are confined to cargo prefix routing, the proxy and hook integrity — the `rewrite` contract is untouched |
-| 1.3.0 (this machine, current) | 2026-11-30 | unchanged. All four exit-code values keep their meaning (Allow 0 / Deny 2 / Ask 3 / Default 3 / Defer 1); the recursion guard text is byte-identical to 1.2.1 at `src/discover/registry.rs:1050` and `:2224`; `rtk gain -f json` still carries the same 8-field `summary` block. The one new route is `rtk nix` (matches `nix [flags] search` only). Every row of the prefix and identity-guard tables above re-measured identically |
+| 1.3.0 (this machine, then) | 2026-11-30 | unchanged. All four exit-code values keep their meaning (Allow 0 / Deny 2 / Ask 3 / Default 3 / Defer 1); the recursion guard text is byte-identical to 1.2.1 at `src/discover/registry.rs:1050` and `:2224`; `rtk gain -f json` still carries the same 8-field `summary` block. The one new route is `rtk nix` (matches `nix [flags] search` only). Every row of the prefix and identity-guard tables above re-measured identically |
+| 1.4.0 (this machine, current) | 2026-12-17 | unchanged. All four exit-code values, identity pass-through, compound/pipeline rewriting and `RTK_REWRITE_HOST=openclaw` behave as on 1.3.0; `rtk gain -f json` keeps the same 8-field `summary`; `jj log -r 'all()'` and `nix search` are still rewritten. Behavior changes are filter-side only: `jj log` with `-p`/`-s`/`--stat`/`--summary`/`--git`/`--patch` now passes through via `exclude_command` (exit 1, not rewritten; 1.3.0 rewrote it), while log lines without a severity, grep-flag fallback and vitest 5 report parsing change rtk's output, not the `rewrite` process contract |
 
 **The identity guard is a literal, case-sensitive match — a hard ceiling on the rtk side.**
 rtk only treats a command as "already an rtk invocation" when the first word is literally
 `rtk ` (case-sensitive, no path form, no `.exe` form). So all of the following are taken
 as **ordinary commands** and measure **exit 1** (no rewrite):
 
-| Input | Measured on rtk 1.2.1, identical on 1.3.0 |
+| Input | Measured on rtk 1.2.1, identical on 1.3.0 and 1.4.0 |
 |-------|------------------------------------------|
 | `RTK git status` | exit 1 |
 | `./rtk git status` | exit 1 |
@@ -517,9 +553,13 @@ many commands" is one SQL query.
   host draws its own context-occupancy meter). `order: 5` places it after the host's own
   stats (`order: 0`).
 - **Data path**: the same-origin route `/rtk-stats/api/summary?sessionId=…`, reading
-  `history.db` over a read-only connection, and it must pass the host's
-  `ctx.connection.requestRejection(req)` first — since 0.2.0-rc.1 plugin prefix routes
-  are not authenticated by the host, so skipping the fence leaves a bare route.
+  `history.db` over a read-only connection, and it must pass the host's connection
+  fence first: on 0.2.x the plugin calls `ctx.connection.requestRejection(req)` itself
+  (since 0.2.0-rc.1 plugin prefix routes are not authenticated by the host); 0.3.0
+  removes `requestRejection` and instead `webServer` routes carry a built-in `auth`
+  policy (default `required`, decided by the connection plugin through
+  `webserver/authorize`) that rejects unauthenticated requests on the host side. The
+  plugin registers without `auth`, so both host generations keep the fence.
 - **Every failure is soft**: missing database, missing `node:sqlite` (Node < 22.5), a
   host without the seat, a route that never mounted — the readout simply does not
   render, and command rewriting/execution is untouched.
